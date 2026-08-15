@@ -26,6 +26,8 @@ void board_lowlevel_init(void)
     RCC_AHB1PeriphClockCmd(RCC_AHB1Periph_DMA1, ENABLE);
     RCC_AHB1PeriphClockCmd(RCC_AHB1Periph_DMA2, ENABLE);
     PWR_BackupAccessCmd(ENABLE);
+    // 使能 LSI 时钟，作为 RTC 的时钟源  
+    // 因为板子上没有外接晶振，所以只能使用内部的 LSI 时钟
     RCC_LSICmd(ENABLE);
     while(RCC_GetFlagStatus(RCC_FLAG_LSIRDY) == RESET);
     RCC_RTCCLKConfig(RCC_RTCCLKSource_LSI);    
