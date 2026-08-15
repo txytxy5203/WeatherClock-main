@@ -75,6 +75,7 @@ static void console_int_init(void)
     NVIC_SetPriority(DMA1_Stream6_IRQn, 5);
 }
 
+// 初始化调试串口
 void console_init(void)
 {
     write_async_semaphore = xSemaphoreCreateBinary();

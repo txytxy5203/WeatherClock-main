@@ -8,6 +8,7 @@
 #include "rtc.h"
 #include "aht20.h"
 
+// 开启所有外设的时钟
 void board_lowlevel_init(void)
 {
     RCC_AHB1PeriphClockCmd(RCC_AHB1Periph_GPIOA, ENABLE);
@@ -40,25 +41,34 @@ void board_init(void)
     aht20_init();
 }
 
+// 重定向printf到串口
 int fputc(int ch, FILE *f)
 {
+    // 你用的 printf("...") 是从 C 库来的
+    // 它内部最终会逐字符调用  fputc()。你的板子属于"嵌入式环境"，没有文件系统
+    // 所以需要自己实现 fputc 告诉 printf：把每个字符通过哪个串口发出去
+
     USART_SendData(USART2, (uint8_t)ch);
     while (USART_GetFlagStatus(USART2, USART_FLAG_TXE) == RESET);
     return ch;
 }
 
+
+// FreeRTOS 断言失败处理函数
 void vAssertCalled(const char *file, int line)
 {
     portDISABLE_INTERRUPTS();
     printf("Assert Called: %s(%d)\n", file, line);
 }
 
+// FreeRTOS 堆栈溢出处理函数
 void vApplicationStackOverflowHook(TaskHandle_t xTask, char *pcTaskName)
 {
     printf("Stack Overflowed: %s\n", pcTaskName);
     configASSERT(0);
 }
 
+// FreeRTOS 内存分配失败处理函数
 void vApplicationMallocFailedHook(void)
 {
     printf("Malloc Failed\n");
