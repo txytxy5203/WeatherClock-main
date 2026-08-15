@@ -77,7 +77,7 @@ void rtc_get_time(rtc_date_time_t *date_time)
     rtc_date_time_t time1, time2;
     do {
         _rtc_get_time_once(&time1);
-        _rtc_get_time_once(&time2);     // 连续读两次
+        _rtc_get_time_once(&time2);             // 连续读两次
     } while (memcmp(&time1, &time2, sizeof(rtc_date_time_t)) != 0);     // 两次一致才返回
     
     memcpy(date_time, &time1, sizeof(rtc_date_time_t));

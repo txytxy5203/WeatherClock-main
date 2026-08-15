@@ -1,7 +1,7 @@
-# WeatherClock
+# 项目描述
 梅花嵌入式天气时钟项目源码
 
-## 项目架构
+# 项目架构
 
 ┌──────────────────────────────────────────────────────────┐
 │ Application（应用层）— app/                              │
@@ -26,9 +26,9 @@
 └──────────────────────────────────────────────────────────┘
 
 
-## 硬件图片
-## 软件实现细节
-### tim_delay
+# 硬件图片
+# 软件实现细节
+## tim_delay
 使用 TIM6 定时器 + 中断 做一个精确到us的延时工具
 ```c
 uint64_t tim_now(void)
@@ -43,5 +43,58 @@ uint64_t tim_now(void)
     return now;
 }
 ```
-## 遇到的问题
+
+## rtc
+rtc操作要两次，保证读写的准确性
+```c
+// get 和 set RTC 时间的函数，保证时间设置和读取的原子性
+void rtc_set_time(const rtc_date_time_t *date_time)
+{
+    // 为什么写了一遍还读回来检查？RTC 有个规则：
+    // 写寄存器时，如果正好跨越了秒边界，可能写入失败或错乱
+    // 所以"写完 → 读回 → 对比 → 不对就重来"——保证写准了。
+
+    rtc_date_time_t rtime;
+    do {
+        _rtc_set_time_once(date_time);
+        _rtc_get_time_once(&rtime);             // 写完后立刻读回来
+    } while (date_time->second != rtime.second);
+}
+```
+## ui
+填充颜色、写字符串、画图 三种操作只可能是其中的一个，所以用union
+```c
+typedef struct
+{
+    ui_action_t action;          // 你要画什么？填充颜色 / 写字 / 画图
+    union                        // 根据 action 不同，使用不同的一组参数
+    {
+        struct { x, y, width, height, color } fill_color;
+        struct { x, y, str, color, bg_color, font } write_string;
+        struct { x, y, image } draw_image;
+    };
+} ui_message_t;
+
+```
+
+在屏幕上写字符串的时候要拷贝一份，因为字符串可能是局部变量或者栈上的数据
+
+```c
+void ui_write_string(uint16_t x, uint16_t y, const char *str, uint16_t color, uint16_t bg_color, const font_t *font)
+{
+    // 由于字符串可能是局部变量或者栈上的数据，所以需要在堆上分配内存来保存字符串
+    // 确保在 UI 任务中使用时不会出错
+    char *pstr = pvPortMalloc(strlen(str) + 1);
+    if (pstr == NULL)
+    {
+        printf("ui write string malloc failed: %s", str);
+        return;
+    }
+    strcpy(pstr, str);
+    
+    ······
+```
+
+
+# 遇到的问题
 
