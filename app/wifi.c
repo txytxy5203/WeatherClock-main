@@ -31,6 +31,7 @@ void wifi_init(void)
     
     return;
     
+    // 这里就使用之前说的goto
 err:
     error_page_display("wireless init failed");
     while (1)

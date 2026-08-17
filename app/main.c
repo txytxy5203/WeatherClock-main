@@ -11,8 +11,19 @@
 extern void board_lowlevel_init(void);
 extern void board_init(void);
 
+/*
+    驱动层 = "怎么操作硬件？"（换硬件就得改）
+    应用层 = "产品要做什么？"（换了硬件它照样想干这件事）
+    
+    "我在跟谁打交道？"
+        跟具体硬件芯片/外设交道 → 驱动层
+        跟业务需求/使用场景交道 → 应用层
+
+*/
+
 static void main_init(void *param)
 {
+    // main_init里只会调用应用层的东西？
     board_init();
 	
     ui_init();

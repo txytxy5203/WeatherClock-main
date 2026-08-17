@@ -14,13 +14,14 @@
 
 #define ARRAY_SIZE(arr) (sizeof(arr) / sizeof((arr)[0]))
 
+// 应答枚举类型
 typedef enum
 {
-    AT_ACK_NONE,
-    AT_ACK_OK,
-    AT_ACK_ERROR,
-    AT_ACK_BUSY,
-    AT_ACK_READY,
+    AT_ACK_NONE,        // 没有匹配到任何应答
+    AT_ACK_OK,          // 匹配到 "OK\r\n"
+    AT_ACK_ERROR,       // 匹配到 "ERROR\r\n"
+    AT_ACK_BUSY,        // 匹配到 busy
+    AT_ACK_READY,       // 匹配到 ready
 } at_ack_t;
 
 typedef struct
@@ -29,6 +30,8 @@ typedef struct
     const char *string;
 } at_ack_match_t;
 
+// 匹配应答字符串和枚举值的数组  其实就是字典
+// C里面还可以使用 switch—case 和 二维数组 代替字典
 static const at_ack_match_t at_ack_matches[] = 
 {
     {AT_ACK_OK, "OK\r\n"},
@@ -37,16 +40,17 @@ static const at_ack_match_t at_ack_matches[] =
     {AT_ACK_READY, "ready\r\n"},
 };
 
-static char *rxline;
-static char rxbuf[1024];
-static uint32_t rxlen;
-static at_ack_t rxack;
-static SemaphoreHandle_t at_ack_sempahore;
+static char *rxline;            // 指向 rxbuf 中当前行的指针
+static char rxbuf[1024];        // 接收缓冲区
+static uint32_t rxlen;          // 接收缓冲区中已接收的字节数
+static at_ack_t rxack;          // 接收缓冲区中匹配到的应答类型
+static SemaphoreHandle_t at_ack_sempahore;      // 用于等待ESP32模块应答的信号量
 
 static bool esp_at_write_command(const char *command, uint32_t timeout);
 static bool esp_at_wait_boot(uint32_t timeout);
 static bool esp_at_wait_ready(uint32_t timeout);
 
+// 初始化串口 GPIO 引脚  复用为USART1
 static void esp_at_io_init(void)
 {
     GPIO_PinAFConfig(GPIOA, GPIO_PinSource9, GPIO_AF_USART1);
@@ -73,13 +77,17 @@ static void esp_at_usart_init(void)
     USART_InitStructure.USART_WordLength = USART_WordLength_8b;
     
     USART_Init(USART1, &USART_InitStructure);
-    USART_DMACmd(USART1, USART_DMAReq_Tx, ENABLE);
-    USART_ITConfig(USART1, USART_IT_RXNE, ENABLE);
+    USART_DMACmd(USART1, USART_DMAReq_Tx, ENABLE);          // TX 走 DMA
+    USART_ITConfig(USART1, USART_IT_RXNE, ENABLE);          // RX 走 中断
     USART_Cmd(USART1, ENABLE);
 }
 
 static void esp_at_dma_init(void)
 {
+    // 为什么用 DMA？CPU 设好"搬哪、搬多少"后，DMA 硬件自动把字符串一个字符一个字符地写进串口寄存器
+    // CPU 全程不参与 效率高。
+
+
     DMA_InitTypeDef DMA_InitStruct;
     DMA_StructInit(&DMA_InitStruct);
     DMA_InitStruct.DMA_Channel = DMA_Channel_4;
@@ -109,8 +117,10 @@ static void esp_at_int_init(void)
     NVIC_SetPriority(USART1_IRQn, 5);
 }
 
+// 初始化配置串口、DMA、GPIO、NVIC
 static void esp_at_lowlevel_init(void)
 {
+    // 四个初始化一次打包
     esp_at_usart_init();
     esp_at_dma_init();
     esp_at_int_init();
@@ -124,30 +134,26 @@ bool esp_at_init(void)
     
     esp_at_lowlevel_init();
     
-    if (!esp_at_wait_boot(3000))
+    if (!esp_at_wait_boot(3000))      // 反复发送 "AT\r\n" 等待 ESP32/ESP8266 模块启动  回答OK
         return false;
-    if (!esp_at_write_command("AT+RESTORE\r\n", 2000))
+    if (!esp_at_write_command("AT+RESTORE\r\n", 2000))      // 恢复出厂
         return false;
-    if (!esp_at_wait_ready(5000))
+    if (!esp_at_wait_ready(5000))                           // 等重启后输出 "ready"
         return false;
     
     return true;
 }
 
+// DMA 发出命令
 static void esp_at_usart_write(const char *data)
 {
-//    while (*data)
-//    {
-//        while (USART_GetFlagStatus(USART1, USART_FLAG_TXE) == RESET);
-//        USART_SendData(USART1, (uint8_t)*data++);
-//    }
-	  uint32_t len = strlen(data);
+	uint32_t len = strlen(data);
     
-    DMA2_Stream7->M0AR = (uint32_t)data;
-    DMA2_Stream7->NDTR = len;
+    DMA2_Stream7->M0AR = (uint32_t)data;            // 把命令字符串地址告诉 DMA
+    DMA2_Stream7->NDTR = len;                       // 把命令字符串长度告诉 DMA
 
-    DMA_ClearFlag(DMA2_Stream7, DMA_FLAG_TCIF7);
-    DMA_Cmd(DMA2_Stream7, ENABLE);
+    DMA_ClearFlag(DMA2_Stream7, DMA_FLAG_TCIF7);     
+    DMA_Cmd(DMA2_Stream7, ENABLE);                  // 启动DMA传输
 
 }
 
@@ -162,9 +168,10 @@ static at_ack_t match_internal_ack(const char *str)
     return AT_ACK_NONE;
 }
 
+// 等待接收响应
 static at_ack_t esp_at_usart_wait_receive(uint32_t timeout)
 {
-	  rxlen = 0;
+	rxlen = 0;
     rxline = rxbuf;
     bool acked = xSemaphoreTake(at_ack_sempahore, pdMS_TO_TICKS(timeout)) == pdPASS;
     return acked ? rxack : AT_ACK_NONE;
@@ -172,28 +179,44 @@ static at_ack_t esp_at_usart_wait_receive(uint32_t timeout)
 
 static bool esp_at_wait_ready(uint32_t timeout)
 {
-    // 等待 ready 前必须清零，因为 AT+RESTORE 后 ESP32 重启会输出大量启动日志，
-    // 若不清零，残留的旧接收数据会干扰 "ready" 行的匹配。
-//    rxlen = 0;
-//    rxline = rxbuf;
     rxack = AT_ACK_NONE;
     return esp_at_usart_wait_receive(timeout) == AT_ACK_READY;
 }
 
+// 命令的核心封装
 static bool esp_at_write_command(const char *command, uint32_t timeout)
 {
+    /*
+    任务 main_init 执行：
+    esp_at_write_command("AT+CWMODE=1")
+        │
+        ├── esp_at_usart_write()      ← 发出命令（DMA 搬走）
+        │
+        ├── esp_at_usart_wait_receive()
+        │       │
+        │       └── xSemaphoreTake(信号量, 2000ms)
+        │               │
+        │   ┌───────────┴───────────┐
+        │   │                       │
+        │ 条件未满足               条件满足（ESP32 回来了）
+        │（ESP32 还没回复）         │
+        │       │                  │
+        │  任务"睡着"了 ←──────── 中断里 xSemaphoreGiveFromISR()
+        │  CPU 让给 UI任务/工作队列   把信号量"点亮"并唤醒它
+        │       │                  │
+        │  等待中...             任务被叫醒，xSemaphoreTake 返回
+        │                           │
+        │                      拿到 rxack = AT_ACK_OK
+        └───────────────────────────┘
+    return (rxack == AT_ACK_OK)  → true
+    */
+
 #if ESP_AT_DEBUG
     printf("[DEBUG] Send: %s\n", command);
 #endif
 
-    // 必须在发送之前清零，否则长命令的回显数据会在发送期间被中断写入，
-    // 发送完成后再清零会把已接收的数据计数丢掉，导致 OK 匹配错位。
-//    rxlen = 0;
-//    rxline = rxbuf;
-//    rxack = AT_ACK_NONE;
-
-    esp_at_usart_write(command);
-    at_ack_t ack = esp_at_usart_wait_receive(timeout);
+    esp_at_usart_write(command);                        // 通过DMA发送AT命令
+    at_ack_t ack = esp_at_usart_wait_receive(timeout);  // 等待接收响应    
 
 #if ESP_AT_DEBUG
     printf("[DEBUG] Response:\n%s\n", rxbuf);
@@ -388,11 +411,12 @@ void USART1_IRQHandler(void)
             if (rxbuf[rxlen - 1] == '\n')
             {
                 rxbuf[rxlen] = '\0';
-                at_ack_t ack = match_internal_ack(rxline);
+                at_ack_t ack = match_internal_ack(rxline);      // 匹配 "OK\r\n" 等
                 if (ack != AT_ACK_NONE)
                 {
                     rxack = ack;
                     BaseType_t pxHigherPriorityTaskWoken;
+                    // 点亮（中断里，带特殊的FromISR后缀）
                     xSemaphoreGiveFromISR(at_ack_sempahore, &pxHigherPriorityTaskWoken);
                     portYIELD_FROM_ISR(pxHigherPriorityTaskWoken);
                 }
