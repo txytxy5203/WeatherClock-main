@@ -168,7 +168,7 @@ static at_ack_t match_internal_ack(const char *str)
     return AT_ACK_NONE;
 }
 
-// 等待接收响应
+// 核心函数 2  wait_receive
 static at_ack_t esp_at_usart_wait_receive(uint32_t timeout)
 {
 	rxlen = 0;
@@ -183,7 +183,7 @@ static bool esp_at_wait_ready(uint32_t timeout)
     return esp_at_usart_wait_receive(timeout) == AT_ACK_READY;
 }
 
-// 命令的核心封装
+// 核心函数 1  write_command
 static bool esp_at_write_command(const char *command, uint32_t timeout)
 {
     /*
@@ -248,6 +248,7 @@ bool esp_at_wifi_init(void)
 
 bool esp_at_connect_wifi(const char *ssid, const char *pwd, const char *mac)
 {
+    // 这里只管发命令，不管连接成功与否，连接成功与否由 esp_at_get_wifi_info() 来判断
     if (ssid == NULL || pwd == NULL)
         return false;
     

@@ -46,7 +46,7 @@ void wifi_wait_connect(void)
     
     esp_at_connect_wifi(WIFI_SSID, WIFI_PASSWD, NULL);
     
-    for (uint32_t t = 0; t < 10 * 1000; t += 100)
+    for (uint32_t t = 0; t < 10 * 1000; t += 100)       // ×î¶àµÈ´ý10Ãë
     {
         vTaskDelay(pdMS_TO_TICKS(100));
         esp_wifi_info_t wifi = { 0 };

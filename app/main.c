@@ -31,7 +31,7 @@ static void main_init(void *param)
     welcome_page_display();
 
     wifi_init();
-    wifi_page_display();
+    wifi_page_display();            // 显示连接WiFi时的等待界面
     wifi_wait_connect();
 
     main_page_display();

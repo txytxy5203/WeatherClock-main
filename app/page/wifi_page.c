@@ -4,12 +4,15 @@
 #include "ui.h"
 #include "app.h"
 
+// 连接WiFi时的等待界面
 void wifi_page_display(void)
 {
     static const char *ssid = WIFI_SSID;
+    
+    // 计算WiFi名称的起始x坐标，使其居中显示
     uint16_t ssid_startx = 0;
-    int ssid_len = strlen(ssid) * font20_maple_bold.size / 2;
-    if (ssid_len < UI_WIDTH)
+    int ssid_len = strlen(ssid) * font20_maple_bold.size / 2;       // 字符个数 ×（20号字宽度20/2=10）= 文字总宽
+    if (ssid_len < UI_WIDTH)            // 如果WiFi名称长度小于屏幕宽度，则居中显示
         ssid_startx = (UI_WIDTH - ssid_len + 1) / 2;
     
     const uint16_t color_bg = mkcolor(0, 0, 0);
