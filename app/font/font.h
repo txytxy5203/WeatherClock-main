@@ -13,10 +13,10 @@ typedef struct
 
 typedef struct
 {
-    const uint8_t *ascii_model;
-    const char *ascii_map;
-    const font_chinese_t *chinese;
-    uint16_t size;
+    const uint8_t *ascii_model;         // 英文/数字的点阵数据
+    const char *ascii_map;              // 英文/数字的字符映射表(第几个字符对应哪个ascii码)
+    const font_chinese_t *chinese;      // 中文的点阵数据
+    uint16_t size;                      // 字体大小，单位为像素
 } font_t;
 
 extern const font_t font16_maple;

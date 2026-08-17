@@ -1,8 +1,8 @@
-#include "ui.h"
+#include "ui.h" 
 
 void welcome_page_display(void)
 {
-    const uint16_t color_bg = mkcolor(0, 0, 0);
+    const uint16_t color_bg = mkcolor(0, 0, 0);     // ºÚÉ«±³¾°
     ui_fill_color(0, 0, UI_WIDTH - 1, UI_HEIGHT - 1, color_bg);
     // TODO ¼ÇµÃ»»Í¼Æ¬
     ui_draw_image(30, 10, &img_meihua); 

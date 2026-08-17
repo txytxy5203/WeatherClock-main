@@ -61,10 +61,14 @@ static void ui_func(void *param)
     ui_message_t msg;
     
     // 把慢速硬件初始化放独立任务
+    // 只执行一次
     st7789_init();
     
     while (1)
     {
+        // 等消息 
+        // 没消息，任务挂起，保存现场
+        // 有消息，恢复现场，继续执行
         xQueueReceive(ui_queue, &msg, portMAX_DELAY);
         
         switch (msg.action)

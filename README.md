@@ -95,6 +95,12 @@ void ui_write_string(uint16_t x, uint16_t y, const char *str, uint16_t color, ui
     ······
 ```
 
+把 RGB 压缩成 16 位，
+屏幕发色数是 **RGB565**（红 5 位、绿 6 位、蓝 5 位），跟电脑的 **RGB888**不同，所以要压缩
+
+```c
+#define mkcolor(r, g, b) (((r & 0xF8) << 8) | ((g & 0xFC) << 3) | (b >> 3))
+```
 
 # 遇到的问题
 

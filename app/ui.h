@@ -8,6 +8,8 @@
 #define UI_WIDTH    240
 #define UI_HEIGHT   320
 
+// 颜色转换宏函数，将 RGB888 转换为 RGB565
+// 每个通道的高位保留，低位舍弃 拼成16位   肉眼看不出区别
 #define mkcolor(r, g, b) (((r & 0xF8) << 8) | ((g & 0xFC) << 3) | (b >> 3))
 
 void ui_init(void);
