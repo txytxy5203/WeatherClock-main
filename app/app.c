@@ -19,6 +19,7 @@
 #define HOURS(x)        MINUTES((x) * 60)
 #define DAYS(x)          HOURS((x) * 24)
 
+//更新周期表
 #define TIME_SYNC_INTERVAL          HOURS(1)
 #define WIFI_UPDATE_INTERVAL        SECONDS(5)
 #define TIME_UPDATE_INTERVAL        SECONDS(1)
@@ -179,8 +180,8 @@ static void outdoor_update(void)
     
     weather_info_t weather = { 0 };
     // "https://api.seniverse.com/v3/weather/now.json?key=SfRic8Wmp-Qh3OeFk&location=WTEMH46Z5N09&language=en&unit=c"
-		// "https://api.seniverse.com/v3/weather/now.json?key=PGzJ53NvD-JncTOUy&location=WTW0W2VDYEPR&language=en&unit=c"
-    // 杩欓噷瑕佷娇鐢ㄧ閽ワ紒锛侊紒
+	// "https://api.seniverse.com/v3/weather/now.json?key=PGzJ53NvD-JncTOUy&location=WTW0W2VDYEPR&language=en&unit=c"
+    // 要使用私钥 城市的代码也不要精确到区 就到城市就行
 		const char *weather_url = "https://api.seniverse.com/v3/weather/now.json?key=Ss_8ytiwxamlWJup0&location=WTW3SJ5ZBJUY&language=en&unit=c";
     const char *weather_http_response = esp_at_http_get(weather_url);
     if (weather_http_response == NULL)
@@ -207,6 +208,7 @@ static void outdoor_update(void)
     main_page_redraw_outdoor_weather_icon(weather.weather_code);
 }
 
+// 一个"无参函数指针"类型
 typedef void (*app_job_t)(void);
 
 static void app_work(void *param)
@@ -215,12 +217,13 @@ static void app_work(void *param)
     job();
 }
 
+// 慢任务  走工作队列 有阻塞
 static void work_timer_cb(TimerHandle_t timer)
 {
     app_job_t job = (app_job_t)pvTimerGetTimerID(timer);
     workqueue_run(app_work, job);
 }
-
+// 快任务    直接执行    无阻塞
 static void app_timer_cb(TimerHandle_t timer)
 {
     app_job_t job = (app_job_t)pvTimerGetTimerID(timer);
@@ -229,17 +232,23 @@ static void app_timer_cb(TimerHandle_t timer)
 
 void app_init(void)
 {
+    // 创建5个更新的定时器
+    
+    // pdTRUE 自动重载 = 周期性触发
+    // pdFALSE 一次性的
     time_update_timer = xTimerCreate("time update", pdMS_TO_TICKS(TIME_UPDATE_INTERVAL), pdTRUE, time_update, app_timer_cb);
     time_sync_timer = xTimerCreate("time sync", pdMS_TO_TICKS(200), pdFALSE, time_sync, work_timer_cb);
     wifi_update_timer = xTimerCreate("wifi update", pdMS_TO_TICKS(WIFI_UPDATE_INTERVAL), pdTRUE, wifi_update, work_timer_cb);
     inner_update_timer = xTimerCreate("inner upadte", pdMS_TO_TICKS(INNER_UPDATE_INTERVAL), pdTRUE, inner_update, work_timer_cb);
     outdoor_update_timer = xTimerCreate("outdoor update", pdMS_TO_TICKS(OUTDOOR_UPDATE_INTERVAL), pdTRUE, outdoor_update, work_timer_cb);
 
+    // 先立即执行一次 也就是说不等第一个周期
     workqueue_run(app_work, time_sync);
     workqueue_run(app_work, wifi_update);
     workqueue_run(app_work, inner_update);
     workqueue_run(app_work, outdoor_update);
     
+    // 启动所有定时器
     xTimerStart(time_update_timer, 0);
     xTimerStart(time_sync_timer, 0);
     xTimerStart(wifi_update_timer, 0);

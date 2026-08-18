@@ -12,6 +12,7 @@ static const uint16_t color_bg_inner = mkcolor(136, 217, 234);
 static const uint16_t color_bg_outdoor = mkcolor(254, 135, 75);
 
 // 主界面绘制
+// 只绘制这一次  画面更新不是重新画整个页面而是局部挖补
 void main_page_display(void)
 {
     ui_fill_color(0, 0, UI_WIDTH - 1, UI_HEIGHT - 1, mkcolor(0, 0, 0));
