@@ -41,6 +41,7 @@ static TimerHandle_t time_update_timer;
 static TimerHandle_t inner_update_timer;
 static TimerHandle_t outdoor_update_timer;
 
+// 更新RTC时钟
 static void time_sync(void)
 {
     uint32_t restart_sync_delay = TIME_SYNC_INTERVAL;
@@ -56,6 +57,7 @@ static void time_sync(void)
     
     if (esp_date.year < 2000)
     {
+        // esp_at_snap 数据的合理性
         printf("[SNTP] invalid date formate\n");
         restart_sync_delay = SECONDS(1);
         goto err;
@@ -126,11 +128,10 @@ static void time_update(void)
     {
         return;
     }
-    
-    if (memcmp(&date, &last_date, sizeof(rtc_date_time_t)) == 0)
-    {
+
+    // 没变化就跳过   避免无意义地刷屏消耗资源
+    if (memcmp(&date, &last_date, sizeof(rtc_date_time_t)) == 0)   
         return;
-    }
     
     memcpy(&last_date, &date, sizeof(rtc_date_time_t));
     main_page_redraw_time(&date);
@@ -219,13 +220,15 @@ static void app_work(void *param)
 
 // 慢任务  走工作队列 有阻塞
 static void work_timer_cb(TimerHandle_t timer)
-{
+{   
     app_job_t job = (app_job_t)pvTimerGetTimerID(timer);
     workqueue_run(app_work, job);
 }
 // 快任务    直接执行    无阻塞
 static void app_timer_cb(TimerHandle_t timer)
 {
+    // pvTimerGetTimerID(timer) 取出创建时传入的 time_update 函数指针
+    // 再封装成 app_job_t 类型传给 app_work
     app_job_t job = (app_job_t)pvTimerGetTimerID(timer);
     job();
 }
