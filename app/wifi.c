@@ -46,9 +46,10 @@ void wifi_wait_connect(void)
     
     esp_at_connect_wifi(WIFI_SSID, WIFI_PASSWD, NULL);
     
+    // 轮询确认连没连上
     for (uint32_t t = 0; t < 10 * 1000; t += 100)       // 最多等待10秒
     {
-        vTaskDelay(pdMS_TO_TICKS(100));
+        vTaskDelay(pdMS_TO_TICKS(100));             // 睡100ms，把CPU让给UI任务/工作队列
         esp_wifi_info_t wifi = { 0 };
         if (esp_at_get_wifi_info(&wifi) && wifi.connected)
         {

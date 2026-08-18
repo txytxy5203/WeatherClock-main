@@ -266,14 +266,21 @@ static bool parse_cwstate_response(const char *response, esp_wifi_info_t *info)
 //    +CWSTATE:2,"Xiaomi Mi MIX 3_5577"
 
 //    OK
-	response = strstr(response, "+CWSTATE:");
+	response = strstr(response, "+CWSTATE:");       // 在response中找 "+CWSTATE："
 	if (response == NULL)
 		return false;
 	
 	int wifi_state;
+    // sscanf 匹配两个变量 
 	if (sscanf(response, "+CWSTATE:%d,\"%63[^\"]", &wifi_state, info->ssid) != 2)
 		return false;
 	
+    /*
+    wifi_state	 含义	  connected
+        0	    未初始化	false
+        1	    未连接	    false
+        2	    已连接	    true
+    */
 	info->connected = (wifi_state == 2);
 	
 	return true;
@@ -295,14 +302,17 @@ static bool parse_cwjap_response(const char *response, esp_wifi_info_t *info)
 	return true;
 }
 
-bool esp_at_get_wifi_info(esp_wifi_info_t *info)
+bool esp_at_get_wifi_info(esp_wifi_info_t *info) 
 {
+    // 查询wifi状态
     if (!esp_at_write_command("AT+CWSTATE?\r\n", 2000))
         return false;
     
+    // get_response 得到esp_at 的回答
     if (!parse_cwstate_response(esp_at_get_response(), info))
         return false;
     
+    // 如果已连接 再查详细信息
     if (info->connected == true)
     {
         if (!esp_at_write_command("AT+CWJAP?\r\n", 2000))
@@ -311,7 +321,6 @@ bool esp_at_get_wifi_info(esp_wifi_info_t *info)
         if (!parse_cwjap_response(esp_at_get_response(), info))
             return false;
     }
-    
     return true;
 }
 
