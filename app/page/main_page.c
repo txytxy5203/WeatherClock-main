@@ -11,6 +11,7 @@ static const uint16_t color_bg_time = mkcolor(248, 248, 248);
 static const uint16_t color_bg_inner = mkcolor(136, 217, 234);
 static const uint16_t color_bg_outdoor = mkcolor(254, 135, 75);
 
+// 主界面绘制
 void main_page_display(void)
 {
     ui_fill_color(0, 0, UI_WIDTH - 1, UI_HEIGHT - 1, mkcolor(0, 0, 0));
@@ -20,6 +21,7 @@ void main_page_display(void)
         // wifi图标
         ui_draw_image(23, 20, &icon_wifi);
         main_page_redraw_wifi_ssid(WIFI_SSID);
+        // 占位符 还没有真实数据时先占个位置
         ui_write_string(25, 42, "--:--", mkcolor(0, 0, 0), color_bg_time, &font76_maple_extrabold);
         ui_write_string(35, 121, "----/--/-- 星期四", mkcolor(143, 143, 143), color_bg_time, &font20_maple_bold);
     } while (0);
@@ -75,6 +77,7 @@ void main_page_redraw_date(rtc_date_time_t *date)
 void main_page_redraw_inner_temperature(float temperature)
 {
     char str[3] = {'-', '-'};
+    // 合理范围才显示数字
     if (temperature > -10.0f && temperature <= 100.0f)
         snprintf(str, sizeof(str), "%2.0f", temperature);
     ui_write_string(30, 192, str, mkcolor(0, 0, 0), color_bg_inner, &font54_maple_semibold);
@@ -105,6 +108,8 @@ void main_page_redraw_outdoor_temperature(float temperature)
 
 void main_page_redraw_outdoor_weather_icon(const int code)
 {
+    // 心知天气的API
+    // https://seniverse.yuque.com/hyper_data/api_v3/yev2c3
     const image_t *icon;
     if (code == 0 || code == 2 || code == 38)
         icon = &icon_qing;
