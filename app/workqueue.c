@@ -23,6 +23,7 @@ static void work_func(void *param)
     }
 }
 
+// 创建工作队列任务
 void workqueue_init(void)
 {
     work_msg_queue = xQueueCreate(16, sizeof(work_message_t));

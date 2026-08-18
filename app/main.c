@@ -18,7 +18,6 @@ extern void board_init(void);
     "我在跟谁打交道？"
         跟具体硬件芯片/外设交道 → 驱动层
         跟业务需求/使用场景交道 → 应用层
-
 */
 
 static void main_init(void *param)
