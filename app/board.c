@@ -50,6 +50,8 @@ int fputc(int ch, FILE *f)
     // 它内部最终会逐字符调用  fputc()。你的板子属于"嵌入式环境"，没有文件系统
     // 所以需要自己实现 fputc 告诉 printf：把每个字符通过哪个串口发出去
 
+    
+    // 原来的版本 还是用轮询的方式
     USART_SendData(USART2, (uint8_t)ch);
     while (USART_GetFlagStatus(USART2, USART_FLAG_TXE) == RESET);
     return ch;

@@ -33,6 +33,17 @@
 - __优先级 5（工作队列）__：专门干"慢活"（读 AHT20、拉天气、查 WiFi），这些可以慢，所以给最低，让位给 UI。
 
 
+UI 任务（ui_func，优先级8）
+  → 取到一条画图消息
+  → 调用 st7789_fill_color / st7789_write_string
+    → 最终进入 st7789_write_gram
+      → DMA_Cmd 启动 DMA
+      → xSemaphoreTake  ← UI 任务在这里"挂起睡觉"
+  ── UI 任务睡觉期间，CPU 去跑工作队列任务、启动任务等 ──
+  DMA 搬完 → 触发中断 → GiveFromISR → 唤醒 UI 任务
+  → UI 任务醒来，继续处理下一条画图消息
+
+
 
 # 硬件图片
 # 软件实现细节

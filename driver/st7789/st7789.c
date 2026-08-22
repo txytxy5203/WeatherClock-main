@@ -10,14 +10,6 @@
 #include "font.h"
 #include "image.h"
 
-// CLK ！！ PB13
-// MOSI ！！ PC3
-// MISO ！！ PC2
-// CS ！！ PE2
-// RESET ！！ PE3
-// DC ！！ PE4
-// BL ！！ PE5
-
 
 // Mine
 // CLK ！！ PB13??SPI2_CLK??
@@ -62,7 +54,7 @@ static void st7789_io_init(void)
     // PB12(CS) | PB1(BL)
     GPIO_InitStruct.GPIO_Pin = CS_PIN | BL_PIN;
     GPIO_Init(CS_PORT, &GPIO_InitStruct);
-    
+     
     // PE1(RESET) | PE2(DC)
     GPIO_InitStruct.GPIO_Pin = RESET_PIN | DC_PIN;
     GPIO_Init(RESET_PORT, &GPIO_InitStruct);
@@ -92,12 +84,14 @@ static void st7789_spi_init(void)
     SPI_InitStruct.SPI_BaudRatePrescaler = SPI_BaudRatePrescaler_4;
     SPI_InitStruct.SPI_FirstBit = SPI_FirstBit_MSB;
     SPI_Init(SPI2, &SPI_InitStruct);
-    SPI_DMACmd(SPI2, SPI_I2S_DMAReq_Tx, ENABLE);
+    SPI_DMACmd(SPI2, SPI_I2S_DMAReq_Tx, ENABLE);    // SPI2由DMA发送 不使用cpu
     SPI_Cmd(SPI2, ENABLE);
 }
 
 static void st7789_dma_init(void)
 {
+    // SPI2 就是 DMA1_Stream4 + Channel0
+
     DMA_InitTypeDef DMA_InitStruct;
     DMA_StructInit(&DMA_InitStruct);
     DMA_InitStruct.DMA_Channel = DMA_Channel_0;
@@ -112,7 +106,7 @@ static void st7789_dma_init(void)
     DMA_InitStruct.DMA_FIFOThreshold = DMA_FIFOThreshold_Full;
     DMA_InitStruct.DMA_MemoryBurst = DMA_MemoryBurst_INC8;
     DMA_InitStruct.DMA_PeripheralBurst = DMA_PeripheralBurst_Single;
-    DMA_ITConfig(DMA1_Stream4, DMA_IT_TC, ENABLE);
+    DMA_ITConfig(DMA1_Stream4, DMA_IT_TC, ENABLE);      // DMA搬运完成产生中断
     DMA_Init(DMA1_Stream4, &DMA_InitStruct);
 }
 
@@ -129,6 +123,7 @@ static void st7789_int_init(void)
 
 void st7789_init(void)
 {
+    // 创建二值信号量
     write_gram_semaphore = xSemaphoreCreateBinary();
     configASSERT(write_gram_semaphore);
     
@@ -137,7 +132,7 @@ void st7789_init(void)
     st7789_int_init();
     st7789_io_init();
     
-    st7789_init_display();
+    st7789_init_display();                                      
 }
 
 static void st7789_write_register(uint8_t reg, uint8_t data[], uint16_t length)
@@ -177,10 +172,13 @@ static void st7789_write_gram(uint8_t data[], uint32_t length, bool singlecolor)
 
         if (singlecolor) DMA1_Stream4->CR &= ~DMA_SxCR_MINC;
         else             DMA1_Stream4->CR |= DMA_SxCR_MINC;
+        // 告诉DMA源地址和数量
         DMA1_Stream4->M0AR = (uint32_t)data;
         DMA1_Stream4->NDTR = chunk_size;
-
+        
+        // 启动DMA 自动把数据放入SPI2
         DMA_Cmd(DMA1_Stream4, ENABLE);
+        // CPU立刻挂起  让出CPU给别的任务  进入阻塞状态
         xSemaphoreTake(write_gram_semaphore, portMAX_DELAY);
         
         if (!singlecolor)
@@ -403,9 +401,11 @@ void DMA1_Stream4_IRQHandler(void)
     if (DMA_GetITStatus(DMA1_Stream4, DMA_IT_TCIF4) == SET)
     {
         BaseType_t pxHigherPriorityTaskWoken;
+        // 点亮信号量
         xSemaphoreGiveFromISR(write_gram_semaphore, &pxHigherPriorityTaskWoken);
         portYIELD_FROM_ISR(pxHigherPriorityTaskWoken);
         
-        DMA_ClearITPendingBit(DMA1_Stream4, DMA_IT_TCIF4);
+        // 清除标志位 防止反复进中断
+        DMA_ClearITPendingBit(DMA1_Stream4, DMA_IT_TCIF4); 
     }
 }
