@@ -123,3 +123,15 @@ void ui_write_string(uint16_t x, uint16_t y, const char *str, uint16_t color, ui
 
 # 遇到的问题
 
+# 待升级
+
+第一优先（最能反驳"老旧/水"，性价比最高）：
+1. ESP32 改用 ESP-IDF 自研固件 + 自定义串口协议（替换 AT）
+2. 顺带接入 MQTT 上云（阿里云 IoT 或 EMQX）
+
+第二优先（最能加"硬核"分）：
+3. STM32 IAP + WiFi OTA（用 W25Q16 暂存）
+
+第三优先（时间充裕才做）：
+4. LVGL 换屏
+5. cJSON + 配置存储
