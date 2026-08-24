@@ -4,3 +4,11 @@
 
 # ugreen nas sync
 **/@eaDir
+
+# ESP-IDF build output (compiled artifacts, never commit)
+esp32_firmware/build/
+esp32_firmware/sdkconfig
+
+# IDE generated
+esp32_firmware/.clangd
+esp32_firmware/.vscode/

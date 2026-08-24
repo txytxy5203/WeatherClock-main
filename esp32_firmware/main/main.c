@@ -1,0 +1,329 @@
+#include <stdio.h>
+#include <string.h>
+#include <stdlib.h>
+#include <time.h>
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "driver/uart.h"
+#include "driver/gpio.h"
+#include "esp_wifi.h"
+#include "esp_event.h"
+#include "esp_netif.h"
+#include "esp_sntp.h"
+#include "esp_http_client.h"
+#include "nvs_flash.h"
+#include "esp_log.h"
+#include "cJSON.h"
+
+// ============ 配置 ============
+#define UART_PORT       UART_NUM_1          // 用 UART1 与 STM32 通信
+#define UART_TX_PIN     7                   // GPIO7（接 STM32 的 RX）
+#define UART_RX_PIN     6                   // GPIO6（接 STM32 的 TX）
+#define UART_BAUD       115200
+#define RX_BUF_SIZE     1024
+
+// 心知天气 API（city 在固件内部固定，STM32 只需发 get_weather）
+#define WEATHER_API_KEY   "Ss_8ytiwxamlWJup0"
+#define WEATHER_API_CITY  "shanghai"
+
+static const char *TAG = "weather_agent";
+
+// ============ 串口收/发 ============
+
+// 发送一帧 JSON（末尾自动补 \n）
+static void send_frame(const char *json)
+{
+    uart_write_bytes(UART_PORT, json, strlen(json));
+    uart_write_bytes(UART_PORT, "\n", 1);
+}
+
+// 发送一个成功的响应
+static void send_ok(const char *cmd)
+{
+    char buf[128];
+    snprintf(buf, sizeof(buf), "{\"cmd\":\"%s\",\"result\":\"ok\",\"data\":{}}", cmd);
+    send_frame(buf);
+}
+
+// 发送一个失败的响应
+static void send_err(const char *cmd, const char *err)
+{
+    char buf[128];
+    snprintf(buf, sizeof(buf), "{\"cmd\":\"%s\",\"result\":\"error\",\"err\":\"%s\",\"data\":{}}", cmd, err);
+    send_frame(buf);
+}
+
+// ============ 命令处理 ============
+
+// 1. connect_wifi
+static void handle_connect_wifi(cJSON *params)
+{
+    cJSON *ssid = cJSON_GetObjectItem(params, "ssid");
+    cJSON *pwd  = cJSON_GetObjectItem(params, "pwd");
+    if (!ssid || !pwd)
+    {
+        send_err("connect_wifi", "bad params");
+        return;
+    }
+
+    wifi_config_t wifi_config = { 0 };
+    strncpy((char *)wifi_config.sta.ssid, ssid->valuestring, sizeof(wifi_config.sta.ssid) - 1);
+    strncpy((char *)wifi_config.sta.password, pwd->valuestring, sizeof(wifi_config.sta.password) - 1);
+
+    esp_wifi_set_config(WIFI_IF_STA, &wifi_config);
+    esp_err_t ret = esp_wifi_connect();
+    if (ret == ESP_OK)
+        send_ok("connect_wifi");
+    else
+        send_err("connect_wifi", "connect fail");
+}
+
+// 2. get_wifi_info
+static void handle_get_wifi_info(void)
+{
+    char buf[256];
+    wifi_ap_record_t ap = { 0 };
+    bool connected = (esp_wifi_sta_get_ap_info(&ap) == ESP_OK);
+
+    char bssid[18] = "00:00:00:00:00:00";
+    if (connected)
+    {
+        snprintf(bssid, sizeof(bssid), "%02x:%02x:%02x:%02x:%02x:%02x",
+                 ap.bssid[0], ap.bssid[1], ap.bssid[2],
+                 ap.bssid[3], ap.bssid[4], ap.bssid[5]);
+    }
+
+    snprintf(buf, sizeof(buf),
+             "{\"cmd\":\"get_wifi_info\",\"result\":\"ok\",\"data\":{\"connected\":%s,\"ssid\":\"%s\",\"bssid\":\"%s\",\"channel\":%d,\"rssi\":%d}}",
+             connected ? "true" : "false",
+             connected ? (char *)ap.ssid : "",
+             bssid,
+             connected ? ap.primary : 0,
+             connected ? ap.rssi : 0);
+    send_frame(buf);
+}
+
+// 3. get_time
+static void handle_get_time(void)
+{
+    time_t now = time(NULL);
+    struct tm timeinfo;
+    localtime_r(&now, &timeinfo);
+
+    // 等 SNTP 同步成功（最多重试几秒，避免返回 1970 之类的无效时间）
+    if (timeinfo.tm_year < (2026 - 1900))
+    {
+        send_err("get_time", "sntp not ready");
+        return;
+    }
+
+    // weekday：0=周日..6=周六，转成 1=周一..7=周日
+    int weekday = timeinfo.tm_wday == 0 ? 7 : timeinfo.tm_wday;
+
+    char buf[256];
+    snprintf(buf, sizeof(buf),
+             "{\"cmd\":\"get_time\",\"result\":\"ok\",\"data\":{\"year\":%d,\"month\":%d,\"day\":%d,\"hour\":%d,\"minute\":%d,\"second\":%d,\"weekday\":%d}}",
+             timeinfo.tm_year + 1900, timeinfo.tm_mon + 1, timeinfo.tm_mday,
+             timeinfo.tm_hour, timeinfo.tm_min, timeinfo.tm_sec, weekday);
+    send_frame(buf);
+}
+
+// 4. get_weather：HTTP 请求心知天气，解析后回给 STM32
+static void handle_get_weather(void)
+{
+    char url[256];
+    snprintf(url, sizeof(url),
+             "https://api.seniverse.com/v3/weather/now.json?key=%s&location=%s&language=zh-Hans&unit=c",
+             WEATHER_API_KEY, WEATHER_API_CITY);
+
+    esp_http_client_config_t config = { .url = url };
+    esp_http_client_handle_t client = esp_http_client_init(&config);
+    if (!client)
+    {
+        send_err("get_weather", "http init fail");
+        return;
+    }
+
+    esp_err_t err = esp_http_client_open(client, 0);
+    if (err != ESP_OK)
+    {
+        esp_http_client_cleanup(client);
+        send_err("get_weather", "http open fail");
+        return;
+    }
+
+    int content_length = esp_http_client_fetch_headers(client);
+
+    char *resp = malloc(content_length + 1);
+    memset(resp, 0, content_length + 1);
+    esp_http_client_read(client, resp, content_length);
+    esp_http_client_close(client);
+    esp_http_client_cleanup(client);
+
+    // 解析心知天气 JSON
+    cJSON *root = cJSON_Parse(resp);
+    free(resp);
+    if (!root)
+    {
+        send_err("get_weather", "parse fail");
+        return;
+    }
+
+    // 提取 results[0].now.text / code / temperature 和 location.name
+    char city[32] = "shanghai";
+    char weather_text[16] = "";
+    char code[8] = "0";
+    char temperature[8] = "0";
+
+    cJSON *results = cJSON_GetObjectItem(root, "results");
+    if (results && cJSON_GetArraySize(results) > 0)
+    {
+        cJSON *first = cJSON_GetArrayItem(results, 0);
+
+        cJSON *location = cJSON_GetObjectItem(first, "location");
+        cJSON *name = location ? cJSON_GetObjectItem(location, "name") : NULL;
+        if (name) strncpy(city, name->valuestring, sizeof(city) - 1);
+
+        cJSON *now = cJSON_GetObjectItem(first, "now");
+        if (now)
+        {
+            cJSON *text = cJSON_GetObjectItem(now, "text");
+            cJSON *code_item = cJSON_GetObjectItem(now, "code");
+            cJSON *temp = cJSON_GetObjectItem(now, "temperature");
+            if (text) strncpy(weather_text, text->valuestring, sizeof(weather_text) - 1);
+            if (code_item) strncpy(code, code_item->valuestring, sizeof(code) - 1);
+            if (temp) strncpy(temperature, temp->valuestring, sizeof(temperature) - 1);
+        }
+    }
+    cJSON_Delete(root);
+
+    char buf[256];
+    snprintf(buf, sizeof(buf),
+             "{\"cmd\":\"get_weather\",\"result\":\"ok\",\"data\":{\"city\":\"%s\",\"weather\":\"%s\",\"code\":\"%s\",\"temperature\":\"%s\"}}",
+             city, weather_text, code, temperature);
+    send_frame(buf);
+}
+
+// 解析一帧 JSON，分派到对应命令
+static void process_frame(const char *frame)
+{
+    cJSON *root = cJSON_Parse(frame);
+    if (!root)
+    {
+        send_err("unknown", "bad json");
+        return;
+    }
+
+    cJSON *cmd = cJSON_GetObjectItem(root, "cmd");
+    cJSON *params = cJSON_GetObjectItem(root, "params");
+
+    if (!cmd)
+    {
+        cJSON_Delete(root);
+        send_err("unknown", "no cmd");
+        return;
+    }
+
+    ESP_LOGI(TAG, "recv cmd: %s", cmd->valuestring);
+
+    if (strcmp(cmd->valuestring, "connect_wifi") == 0)
+    {
+        if (params) handle_connect_wifi(params);
+        else send_err("connect_wifi", "bad params");
+    }
+    else if (strcmp(cmd->valuestring, "get_wifi_info") == 0)
+    {
+        handle_get_wifi_info();
+    }
+    else if (strcmp(cmd->valuestring, "get_time") == 0)
+    {
+        handle_get_time();
+    }
+    else if (strcmp(cmd->valuestring, "get_weather") == 0)
+    {
+        handle_get_weather();
+    }
+    else
+    {
+        send_err(cmd->valuestring, "unknown cmd");
+    }
+
+    cJSON_Delete(root);
+}
+
+// 串口接收任务：逐字节读，遇 \n 收满一帧
+static void uart_rx_task(void *arg)
+{
+    static char rx_buf[RX_BUF_SIZE];
+    static int rx_len = 0;
+    uint8_t c;
+
+    while (1)
+    {
+        int len = uart_read_bytes(UART_PORT, &c, 1, pdMS_TO_TICKS(100));
+        if (len > 0)
+        {
+            if (c == '\n')
+            {
+                rx_buf[rx_len] = '\0';
+                if (rx_len > 0)
+                    process_frame(rx_buf);
+                rx_len = 0;
+            }
+            else if (rx_len < RX_BUF_SIZE - 1)
+            {
+                rx_buf[rx_len++] = c;
+            }
+        }
+    }
+}
+
+// 初始化串口
+static void uart_init(void)
+{
+    uart_config_t uart_config = {
+        .baud_rate = UART_BAUD,
+        .data_bits = UART_DATA_8_BITS,
+        .parity = UART_PARITY_DISABLE,
+        .stop_bits = UART_STOP_BITS_1,
+        .flow_ctrl = UART_HW_FLOWCTRL_DISABLE,
+        .source_clk = UART_SCLK_DEFAULT,
+    };
+    uart_driver_install(UART_PORT, RX_BUF_SIZE * 2, 0, 0, NULL, 0);
+    uart_param_config(UART_PORT, &uart_config);
+    uart_set_pin(UART_PORT, UART_TX_PIN, UART_RX_PIN, UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE);
+}
+
+// 初始化 WiFi（只启动驱动，不连接；连接由 connect_wifi 命令触发）
+static void wifi_init(void)
+{
+    esp_netif_init();
+    esp_event_loop_create_default();
+    esp_netif_create_default_wifi_sta();
+
+    wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFAULT();
+    esp_wifi_init(&cfg);
+    esp_wifi_set_mode(WIFI_MODE_STA);
+    esp_wifi_start();
+}
+
+// 初始化 SNTP（网络校时）
+static void init_sntp(void)
+{
+    esp_sntp_setoperatingmode(SNTP_OPMODE_POLL);
+    esp_sntp_setservername(0, "ntp.aliyun.com");
+    esp_sntp_setservername(1, "ntp.ntsc.ac.cn");
+    esp_sntp_init();
+}
+
+void app_main(void)
+{
+    nvs_flash_init();
+    wifi_init();
+    init_sntp();
+    uart_init();
+
+    ESP_LOGI(TAG, "firmware started");
+
+    xTaskCreate(uart_rx_task, "uart_rx", 4096, NULL, 5, NULL);
+}
