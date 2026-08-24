@@ -180,20 +180,11 @@ static void outdoor_update(void)
     static weather_info_t last_weather = { 0 };
     
     weather_info_t weather = { 0 };
-    // "https://api.seniverse.com/v3/weather/now.json?key=SfRic8Wmp-Qh3OeFk&location=WTEMH46Z5N09&language=en&unit=c"
-	// "https://api.seniverse.com/v3/weather/now.json?key=PGzJ53NvD-JncTOUy&location=WTW0W2VDYEPR&language=en&unit=c"
-    // 要使用私钥 城市的代码也不要精确到区 就到城市就行
-		const char *weather_url = "https://api.seniverse.com/v3/weather/now.json?key=Ss_8ytiwxamlWJup0&location=WTW3SJ5ZBJUY&language=en&unit=c";
-    const char *weather_http_response = esp_at_http_get(weather_url);
-    if (weather_http_response == NULL)
+    // 天气的 HTTP 请求和 JSON 解析已下沉到 ESP32 固件
+    // STM32 只发结构化请求 get_weather，ESP32 返回解析好的天气数据
+    if (!esp_at_get_weather(&weather))
     {
-        printf("[WEATHER] http error\n");
-        return;
-    }
-    
-    if (!parse_seniverse_response(weather_http_response, &weather))
-    {
-        printf("[WEATHER] parse failed\n");
+        printf("[WEATHER] get weather failed\n");
         return;
     }
     

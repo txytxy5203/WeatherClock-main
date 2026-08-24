@@ -3,6 +3,7 @@
 
 #include <stdbool.h>
 #include <stdint.h>
+#include "weather.h"
 
 typedef struct
 {
@@ -31,6 +32,6 @@ bool esp_at_get_wifi_info(esp_wifi_info_t *info);
 bool wifi_is_connected(void);
 bool esp_at_sntp_init(void);
 bool esp_at_sntp_get_time(esp_date_time_t *date);
-const char *esp_at_http_get(const char *url);
+bool esp_at_get_weather(weather_info_t *weather);
 
 #endif /* __ESP_AT_H__ */

@@ -2,60 +2,42 @@
 #include <stdint.h>
 #include <string.h>
 #include <stdio.h>
-#include <time.h>
+#include <stdlib.h>
 #include "FreeRTOS.h"
 #include "task.h"
 #include "semphr.h"
 #include "stm32f4xx.h"
 #include "esp_at.h"
 
-
 #define ESP_AT_DEBUG    0
 
-#define ARRAY_SIZE(arr) (sizeof(arr) / sizeof((arr)[0]))
-
-// 应答枚举类型
+// 应答类型（新协议只需区分 OK / ERROR / NONE）
 typedef enum
 {
-    AT_ACK_NONE,        // 没有匹配到任何应答
-    AT_ACK_OK,          // 匹配到 "OK\r\n"
-    AT_ACK_ERROR,       // 匹配到 "ERROR\r\n"
-    AT_ACK_BUSY,        // 匹配到 busy
-    AT_ACK_READY,       // 匹配到 ready
+    ACK_NONE,
+    ACK_OK,
+    ACK_ERROR,
 } at_ack_t;
 
-typedef struct
-{
-    at_ack_t ack;
-    const char *string;
-} at_ack_match_t;
+// 接收相关全局变量
+static char rxbuf[1024];        // 接收缓冲区（只用于接收）
+static uint32_t rxlen;          // 已接收字节数
+static at_ack_t rxack;          // 最近匹配到的应答类型
+static SemaphoreHandle_t at_ack_sempahore;  // 收发同步信号量
 
-// 匹配应答字符串和枚举值的数组  其实就是字典
-// C里面还可以使用 switch—case 和 二维数组 代替字典
-static const at_ack_match_t at_ack_matches[] = 
-{
-    {AT_ACK_OK, "OK\r\n"},
-    {AT_ACK_ERROR, "ERROR\r\n"},
-    {AT_ACK_BUSY, "busy p§?§?\r\n"},
-    {AT_ACK_READY, "ready\r\n"},
-};
+// 发送帧缓存（独立于 rxbuf，避免原来"收发共用 rxbuf"的隐患）
+static char tx_buf[256];
 
-static char *rxline;            // 指向 rxbuf 中当前行的指针
-static char rxbuf[1024];        // 接收缓冲区
-static uint32_t rxlen;          // 接收缓冲区中已接收的字节数
-static at_ack_t rxack;          // 接收缓冲区中匹配到的应答类型
-static SemaphoreHandle_t at_ack_sempahore;      // 用于等待ESP32模块应答的信号量
-
-static bool esp_at_write_command(const char *command, uint32_t timeout);
+static bool esp_at_write_command(const char *frame, uint32_t timeout);
 static bool esp_at_wait_boot(uint32_t timeout);
-static bool esp_at_wait_ready(uint32_t timeout);
 
-// 初始化串口 GPIO 引脚  复用为USART1
+// ================== 底层初始化（与协议无关，保持不变） ==================
+
 static void esp_at_io_init(void)
 {
     GPIO_PinAFConfig(GPIOA, GPIO_PinSource9, GPIO_AF_USART1);
     GPIO_PinAFConfig(GPIOA, GPIO_PinSource10, GPIO_AF_USART1);
-    
+
     GPIO_InitTypeDef GPIO_InitStructure;
     GPIO_StructInit(&GPIO_InitStructure);
     GPIO_InitStructure.GPIO_Mode = GPIO_Mode_AF;
@@ -75,19 +57,15 @@ static void esp_at_usart_init(void)
     USART_InitStructure.USART_Parity = USART_Parity_No;
     USART_InitStructure.USART_StopBits = USART_StopBits_1;
     USART_InitStructure.USART_WordLength = USART_WordLength_8b;
-    
+
     USART_Init(USART1, &USART_InitStructure);
-    USART_DMACmd(USART1, USART_DMAReq_Tx, ENABLE);          // TX 走 DMA
-    USART_ITConfig(USART1, USART_IT_RXNE, ENABLE);          // RX 走 中断
+    USART_DMACmd(USART1, USART_DMAReq_Tx, ENABLE);   // TX 走 DMA
+    USART_ITConfig(USART1, USART_IT_RXNE, ENABLE);   // RX 走中断
     USART_Cmd(USART1, ENABLE);
 }
 
 static void esp_at_dma_init(void)
 {
-    // 为什么用 DMA？CPU 设好"搬哪、搬多少"后，DMA 硬件自动把字符串一个字符一个字符地写进串口寄存器
-    // CPU 全程不参与 效率高。
-
-
     DMA_InitTypeDef DMA_InitStruct;
     DMA_StructInit(&DMA_InitStruct);
     DMA_InitStruct.DMA_Channel = DMA_Channel_4;
@@ -117,112 +95,64 @@ static void esp_at_int_init(void)
     NVIC_SetPriority(USART1_IRQn, 5);
 }
 
-// 初始化配置串口、DMA、GPIO、NVIC
 static void esp_at_lowlevel_init(void)
 {
-    // 四个初始化一次打包
     esp_at_usart_init();
     esp_at_dma_init();
     esp_at_int_init();
     esp_at_io_init();
 }
 
-bool esp_at_init(void)
-{
-    at_ack_sempahore = xSemaphoreCreateBinary();
-    configASSERT(at_ack_sempahore);
-    
-    esp_at_lowlevel_init();
-    
-    if (!esp_at_wait_boot(3000))      // 反复发送 "AT\r\n" 等待 ESP32/ESP8266 模块启动  回答OK
-        return false;
-    if (!esp_at_write_command("AT+RESTORE\r\n", 2000))      // 恢复出厂
-        return false;
-    if (!esp_at_wait_ready(5000))                           // 等重启后输出 "ready"
-        return false;
-    
-    return true;
-}
+// ================== 发送（不变） ==================
 
-// DMA 发出命令
 static void esp_at_usart_write(const char *data)
 {
-	uint32_t len = strlen(data);
-    
-    DMA2_Stream7->M0AR = (uint32_t)data;            // 把命令字符串地址告诉 DMA
-    DMA2_Stream7->NDTR = len;                       // 把命令字符串长度告诉 DMA
+    uint32_t len = strlen(data);
 
-    DMA_ClearFlag(DMA2_Stream7, DMA_FLAG_TCIF7);     
-    DMA_Cmd(DMA2_Stream7, ENABLE);                  // 启动DMA传输
+    DMA2_Stream7->M0AR = (uint32_t)data;
+    DMA2_Stream7->NDTR = len;
 
+    DMA_ClearFlag(DMA2_Stream7, DMA_FLAG_TCIF7);
+    DMA_Cmd(DMA2_Stream7, ENABLE);
 }
 
-static at_ack_t match_internal_ack(const char *str)
+// ================== 匹配与接收 ==================
+
+// 匹配 JSON 帧里的 "result":"ok" 或 "result":"error"
+static at_ack_t match_response(const char *str)
 {
-    for (uint32_t i = 0; i < ARRAY_SIZE(at_ack_matches); i++)
-    {
-        if (strcmp(str, at_ack_matches[i].string) == 0)
-            return at_ack_matches[i].ack;
-    }
-    
-    return AT_ACK_NONE;
+    if (strstr(str, "\"result\":\"ok\""))
+        return ACK_OK;
+    if (strstr(str, "\"result\":\"error\""))
+        return ACK_ERROR;
+    return ACK_NONE;
 }
 
-// 核心函数 2  wait_receive
 static at_ack_t esp_at_usart_wait_receive(uint32_t timeout)
 {
-	rxlen = 0;
-    rxline = rxbuf;
     bool acked = xSemaphoreTake(at_ack_sempahore, pdMS_TO_TICKS(timeout)) == pdPASS;
-    return acked ? rxack : AT_ACK_NONE;
+    return acked ? rxack : ACK_NONE;
 }
 
-static bool esp_at_wait_ready(uint32_t timeout)
+// 核心：发送一帧 JSON 命令，等待并返回是否 ok
+static bool esp_at_write_command(const char *frame, uint32_t timeout)
 {
-    rxack = AT_ACK_NONE;
-    return esp_at_usart_wait_receive(timeout) == AT_ACK_READY;
-}
-
-// 核心函数 1  write_command
-static bool esp_at_write_command(const char *command, uint32_t timeout)
-{
-    /*
-    任务 main_init 执行：
-    esp_at_write_command("AT+CWMODE=1")
-        │
-        ├── esp_at_usart_write()      ← 发出命令（DMA 搬走）
-        │
-        ├── esp_at_usart_wait_receive()
-        │       │
-        │       └── xSemaphoreTake(信号量, 2000ms)
-        │               │
-        │   ┌───────────┴───────────┐
-        │   │                       │
-        │ 条件未满足               条件满足（ESP32 回来了）
-        │（ESP32 还没回复）         │
-        │       │                  │
-        │  任务"睡着"了 ←──────── 中断里 xSemaphoreGiveFromISR()
-        │  CPU 让给 UI任务/工作队列   把信号量"点亮"并唤醒它
-        │       │                  │
-        │  等待中...             任务被叫醒，xSemaphoreTake 返回
-        │                           │
-        │                      拿到 rxack = AT_ACK_OK
-        └───────────────────────────┘
-    return (rxack == AT_ACK_OK)  → true
-    */
-
 #if ESP_AT_DEBUG
-    printf("[DEBUG] Send: %s\n", command);
+    printf("[PROTO] Send: %s\n", frame);
 #endif
 
-    esp_at_usart_write(command);                        // 通过DMA发送AT命令
-    at_ack_t ack = esp_at_usart_wait_receive(timeout);  // 等待接收响应    
+    // 必须在发送前清零，避免长帧发送期间进入的接收数据被错误丢弃
+    rxlen = 0;
+    rxack = ACK_NONE;
+
+    esp_at_usart_write(frame);
+    at_ack_t ack = esp_at_usart_wait_receive(timeout);
 
 #if ESP_AT_DEBUG
-    printf("[DEBUG] Response:\n%s\n", rxbuf);
+    printf("[PROTO] Resp: %s\n", rxbuf);
 #endif
 
-    return ack == AT_ACK_OK;
+    return ack == ACK_OK;
 }
 
 static const char *esp_at_get_response(void)
@@ -230,207 +160,164 @@ static const char *esp_at_get_response(void)
     return rxbuf;
 }
 
+// 开机握手：反复发 get_wifi_info 直到 ESP32 应答 ok
 static bool esp_at_wait_boot(uint32_t timeout)
 {
     for (int t = 0; t < timeout; t += 100)
     {
-        if (esp_at_write_command("AT\r\n", 100))
+        if (esp_at_write_command("{\"cmd\":\"get_wifi_info\",\"params\":{}}\n", 100))
             return true;
     }
-    
     return false;
+}
+
+// ================== 对外接口 ==================
+
+bool esp_at_init(void)
+{
+    at_ack_sempahore = xSemaphoreCreateBinary();
+    configASSERT(at_ack_sempahore);
+
+    esp_at_lowlevel_init();
+
+    if (!esp_at_wait_boot(3000))
+        return false;
+
+    return true;
 }
 
 bool esp_at_wifi_init(void)
 {
-    return esp_at_write_command("AT+CWMODE=1\r\n", 2000);
+    // 新架构：ESP32 固件启动时自动进入 station 模式，此函数保留以兼容上层接口
+    return true;
 }
 
 bool esp_at_connect_wifi(const char *ssid, const char *pwd, const char *mac)
 {
-    // 这里只管发命令，不管连接成功与否，连接成功与否由 esp_at_get_wifi_info() 来判断
+    (void)mac;
     if (ssid == NULL || pwd == NULL)
         return false;
-    
-    char *cmd = rxbuf;
-    int len = snprintf(cmd, sizeof(rxbuf), "AT+CWJAP=\"%s\",\"%s\"\r\n", ssid, pwd);
-    if (mac)
-        snprintf(cmd + len, sizeof(rxbuf) - len, ",\"%s\"", mac);
-    
-    return esp_at_write_command(cmd, 5000);
+
+    snprintf(tx_buf, sizeof(tx_buf),
+             "{\"cmd\":\"connect_wifi\",\"params\":{\"ssid\":\"%s\",\"pwd\":\"%s\"}}\n",
+             ssid, pwd);
+
+    return esp_at_write_command(tx_buf, 5000);
 }
 
-static bool parse_cwstate_response(const char *response, esp_wifi_info_t *info)
+// 解析 get_wifi_info 的响应
+static bool parse_wifi_info_response(const char *response, esp_wifi_info_t *info)
 {
-//    AT+CWSTATE?
-//    +CWSTATE:2,"Xiaomi Mi MIX 3_5577"
+    // {"cmd":"get_wifi_info","result":"ok","data":{"connected":true,"ssid":"txy",...}}
+    const char *p;
 
-//    OK
-	response = strstr(response, "+CWSTATE:");       // 在response中找 "+CWSTATE："
-	if (response == NULL)
-		return false;
-	
-	int wifi_state;
-    // sscanf 匹配两个变量 
-	if (sscanf(response, "+CWSTATE:%d,\"%63[^\"]", &wifi_state, info->ssid) != 2)
-		return false;
-	
-    /*
-    wifi_state	 含义	  connected
-        0	    未初始化	false
-        1	    未连接	    false
-        2	    已连接	    true
-    */
-	info->connected = (wifi_state == 2);
-	
-	return true;
-}
+    info->connected = (strstr(response, "\"connected\":true") != NULL);
 
-static bool parse_cwjap_response(const char *response, esp_wifi_info_t *info)
-{
-//    AT+CWJAP?
-//    +CWJAP:"Xiaomi Mi MIX 3_5577","da:b5:3a:e3:2f:60",9,-48,0,1,3,0,1
+    p = strstr(response, "\"ssid\":\"");
+    if (p) { p += strlen("\"ssid\":\""); sscanf(p, "%63[^\"]", info->ssid); }
 
-//    OK
-	response = strstr(response, "+CWJAP:");
-	if (response == NULL)
-		return false;
-	
-	if (sscanf(response, "+CWJAP:\"%63[^\"]\",\"%17[^\"]\",%d,%d", info->ssid, info->bssid, &info->channel, &info->rssi) != 4)
-		return false;
-	
-	return true;
-}
+    p = strstr(response, "\"bssid\":\"");
+    if (p) { p += strlen("\"bssid\":\""); sscanf(p, "%17[^\"]", info->bssid); }
 
-bool esp_at_get_wifi_info(esp_wifi_info_t *info) 
-{
-    // 查询wifi状态
-    if (!esp_at_write_command("AT+CWSTATE?\r\n", 2000))
-        return false;
-    
-    // get_response 得到esp_at 的回答
-    if (!parse_cwstate_response(esp_at_get_response(), info))
-        return false;
-    
-    // 如果已连接 再查详细信息
-    if (info->connected == true)
-    {
-        if (!esp_at_write_command("AT+CWJAP?\r\n", 2000))
-            return false;
-        
-        if (!parse_cwjap_response(esp_at_get_response(), info))
-            return false;
-    }
+    p = strstr(response, "\"channel\":");
+    if (p) { p += strlen("\"channel\":"); info->channel = atoi(p); }
+
+    p = strstr(response, "\"rssi\":");
+    if (p) { p += strlen("\"rssi\":"); info->rssi = atoi(p); }
+
     return true;
+}
+
+bool esp_at_get_wifi_info(esp_wifi_info_t *info)
+{
+    if (!esp_at_write_command("{\"cmd\":\"get_wifi_info\",\"params\":{}}\n", 2000))
+        return false;
+
+    return parse_wifi_info_response(esp_at_get_response(), info);
 }
 
 bool wifi_is_connected(void)
 {
     esp_wifi_info_t info;
     if (esp_at_get_wifi_info(&info))
-    {
         return info.connected;
-    }
     return false;
 }
 
 bool esp_at_sntp_init(void)
 {
-    if (!esp_at_write_command("AT+CIPSNTPCFG=1,8\r\n", 2000))
-        return false;
-    
+    // 新架构：ESP32 固件自动配置 SNTP，此函数保留以兼容上层接口
     return true;
 }
 
-static uint8_t month_str_to_num(const char *month_str)
+// 解析 get_time 的响应
+static bool parse_time_response(const char *response, esp_date_time_t *date)
 {
-	const char *months[] = {"Jan", "Feb", "Mar", "Apr", "May", "Jun", 
-		"Jul", "Aug", "Sep", "Oct", "Nov", "Dec"};
-	for (uint8_t i = 0; i < 12; i++)
-	{
-		if (strcmp(month_str, months[i]) == 0)
-		{
-			return i + 1;
-		}
-	}
-	return 0;
-}
+    // {"cmd":"get_time","result":"ok","data":{"year":2026,...,"weekday":1}}
+    const char *p;
 
+    p = strstr(response, "\"year\":");    if (p) { p += strlen("\"year\":");    sscanf(p, "%hu",  &date->year); }
+    p = strstr(response, "\"month\":");   if (p) { p += strlen("\"month\":");   sscanf(p, "%hhu", &date->month); }
+    p = strstr(response, "\"day\":");     if (p) { p += strlen("\"day\":");     sscanf(p, "%hhu", &date->day); }
+    p = strstr(response, "\"hour\":");    if (p) { p += strlen("\"hour\":");    sscanf(p, "%hhu", &date->hour); }
+    p = strstr(response, "\"minute\":");  if (p) { p += strlen("\"minute\":");  sscanf(p, "%hhu", &date->minute); }
+    p = strstr(response, "\"second\":");  if (p) { p += strlen("\"second\":");  sscanf(p, "%hhu", &date->second); }
+    p = strstr(response, "\"weekday\":"); if (p) { p += strlen("\"weekday\":"); sscanf(p, "%hhu", &date->weekday); }
 
-static uint8_t weekday_str_to_num(const char *weekday_str)
-{
-	const char *weekdays[] = {"Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"};
-	for (uint8_t i = 0; i < 7; i++) {
-		if (strcmp(weekday_str, weekdays[i]) == 0)
-		{
-			return i + 1;
-		}
-	}
-	return 0;
-}
-
-static bool parse_cipsntptime_response(const char *response, esp_date_time_t *date)
-{
-//	AT+CIPSNTPTIME?
-//	+CIPSNTPTIME:Sun Jul 27 14:07:19 2025
-//	OK
-	char weekday_str[8];
-	char month_str[4];
-	response = strstr(response, "+CIPSNTPTIME:");
-	if (sscanf(response, "+CIPSNTPTIME:%3s %3s %hhu %hhu:%hhu:%hhu %hu", 
-			   weekday_str, month_str, 
-			   &date->day, &date->hour, &date->minute, &date->second, &date->year) != 7)
-		return false;
-	
-	date->weekday = weekday_str_to_num(weekday_str);
-	date->month = month_str_to_num(month_str);
-	
-	return true;
+    return true;
 }
 
 bool esp_at_sntp_get_time(esp_date_time_t *date)
 {
-    if (!esp_at_write_command("AT+CIPSNTPTIME?\r\n", 2000))
+    if (!esp_at_write_command("{\"cmd\":\"get_time\",\"params\":{}}\n", 2000))
         return false;
-    
-    if (!parse_cipsntptime_response(esp_at_get_response(), date))
-        return false;
-    
+
+    return parse_time_response(esp_at_get_response(), date);
+}
+
+// 解析 get_weather 的响应
+static bool parse_weather_response(const char *response, weather_info_t *weather)
+{
+    // {"cmd":"get_weather","result":"ok","data":{"city":"Shanghai","weather":"Cloudy","code":"4","temperature":"32"}}
+    const char *p;
+
+    p = strstr(response, "\"city\":\"");        if (p) { p += strlen("\"city\":\"");          sscanf(p, "%31[^\"]", weather->city); }
+    p = strstr(response, "\"weather\":\"");     if (p) { p += strlen("\"weather\":\"");       sscanf(p, "%15[^\"]", weather->weather); }
+    p = strstr(response, "\"code\":\"");        if (p) { p += strlen("\"code\":\"");          weather->weather_code = atoi(p); }
+    p = strstr(response, "\"temperature\":\""); if (p) { p += strlen("\"temperature\":\"");   weather->temperature = atof(p); }
+
     return true;
 }
 
-const char *esp_at_http_get(const char *url)
+bool esp_at_get_weather(weather_info_t *weather)
 {
-//    AT+HTTPCLIENT=2,1,"https://api.seniverse.com/v3/weather/now.json?key=SfRic8Wmp-Qh3OeFk&location=WTEMH46Z5N09&language=en&unit=c",,,2
-//    +HTTPCLIENT:261,{"results":[{"location":{"id":"WTEMH46Z5N09","name":"Hefei","country":"CN","path":"Hefei,Hefei,Anhui,China","timezone":"Asia/Shanghai","timezone_offset":"+08:00"},"now":{"text":"Cloudy","code":"4","temperature":"32"},"last_update":"2025-07-26T16:30:00+08:00"}]}
+    // 城市由 ESP32 固件内部配置管理，STM32 只发"给我天气"
+    if (!esp_at_write_command("{\"cmd\":\"get_weather\",\"params\":{}}\n", 5000))
+        return false;
 
-//    OK
-    char *txbuf = rxbuf;
-    snprintf(txbuf, sizeof(rxbuf), "AT+HTTPCLIENT=2,1,\"%s\",,,2\r\n", url);
-    bool ret = esp_at_write_command(txbuf, 5000);
-    return ret ? esp_at_get_response() : NULL;
+    return parse_weather_response(esp_at_get_response(), weather);
 }
 
+// ================== 串口接收中断 ==================
+
 void USART1_IRQHandler(void)
-{    
+{
     if (USART_GetITStatus(USART1, USART_IT_RXNE) == SET)
     {
         if (rxlen < sizeof(rxbuf) - 1)
         {
             rxbuf[rxlen++] = USART_ReceiveData(USART1);
-            if (rxbuf[rxlen - 1] == '\n')
+            if (rxbuf[rxlen - 1] == '\n')        // 收满一帧（一行 JSON）
             {
                 rxbuf[rxlen] = '\0';
-                at_ack_t ack = match_internal_ack(rxline);      // 匹配 "OK\r\n" 等
-                if (ack != AT_ACK_NONE)
+                at_ack_t ack = match_response(rxbuf);
+                if (ack != ACK_NONE)
                 {
                     rxack = ack;
                     BaseType_t pxHigherPriorityTaskWoken;
-                    // 点亮（中断里，带特殊的FromISR后缀）
                     xSemaphoreGiveFromISR(at_ack_sempahore, &pxHigherPriorityTaskWoken);
                     portYIELD_FROM_ISR(pxHigherPriorityTaskWoken);
                 }
-                rxline = rxbuf + rxlen;
             }
         }
 
