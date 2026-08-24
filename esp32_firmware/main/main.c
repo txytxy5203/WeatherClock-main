@@ -11,6 +11,7 @@
 #include "esp_netif.h"
 #include "esp_sntp.h"
 #include "esp_http_client.h"
+#include "esp_crt_bundle.h"
 #include "nvs_flash.h"
 #include "esp_log.h"
 #include "cJSON.h"
@@ -72,10 +73,33 @@ static void handle_connect_wifi(cJSON *params)
 
     esp_wifi_set_config(WIFI_IF_STA, &wifi_config);
     esp_err_t ret = esp_wifi_connect();
-    if (ret == ESP_OK)
-        send_ok("connect_wifi");
-    else
+    if (ret != ESP_OK)
+    {
         send_err("connect_wifi", "connect fail");
+        return;
+    }
+
+    // 等待真正连接成功（最多 10 秒）
+    wifi_ap_record_t ap;
+    int timeout = 100;
+    while (timeout-- > 0)
+    {
+        if (esp_wifi_sta_get_ap_info(&ap) == ESP_OK)
+            break;
+        vTaskDelay(pdMS_TO_TICKS(100));
+    }
+
+    if (timeout <= 0)
+    {
+        send_err("connect_wifi", "connect timeout");
+        return;
+    }
+
+    // WiFi 已连上，重启 SNTP 并等待首次时间同步完成
+    esp_sntp_restart();
+    vTaskDelay(pdMS_TO_TICKS(2000));
+
+    send_ok("connect_wifi");
 }
 
 // 2. get_wifi_info
@@ -133,10 +157,13 @@ static void handle_get_weather(void)
 {
     char url[256];
     snprintf(url, sizeof(url),
-             "https://api.seniverse.com/v3/weather/now.json?key=%s&location=%s&language=zh-Hans&unit=c",
+             "https://api.seniverse.com/v3/weather/now.json?key=%s&location=%s&language=en&unit=c",
              WEATHER_API_KEY, WEATHER_API_CITY);
 
-    esp_http_client_config_t config = { .url = url };
+    esp_http_client_config_t config = {
+        .url = url,
+        .crt_bundle_attach = esp_crt_bundle_attach,   // 使用内置证书 bundle，可验证 HTTPS 证书
+    };
     esp_http_client_handle_t client = esp_http_client_init(&config);
     if (!client)
     {
@@ -318,6 +345,10 @@ static void init_sntp(void)
 
 void app_main(void)
 {
+    // 设置时区为北京时间（UTC+8），否则 SNTP 同步到的是 UTC 时间，比北京慢 8 小时
+    setenv("TZ", "CST-8", 1);
+    tzset();
+
     nvs_flash_init();
     wifi_init();
     init_sntp();
