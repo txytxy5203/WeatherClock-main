@@ -28,6 +28,9 @@ static SemaphoreHandle_t at_ack_sempahore;  // 收发同步信号量
 // 发送帧缓存（独立于 rxbuf，避免原来"收发共用 rxbuf"的隐患）
 static char tx_buf[256];
 
+// MQTT 事件回调（阶段2：ES32 主动推送云命令时调用，在中断里触发）
+static esp_mqtt_event_cb_t mqtt_event_cb = NULL;
+
 static bool esp_at_write_command(const char *frame, uint32_t timeout);
 static bool esp_at_wait_boot(uint32_t timeout);
 
@@ -114,6 +117,12 @@ static void esp_at_usart_write(const char *data)
 
     DMA_ClearFlag(DMA2_Stream7, DMA_FLAG_TCIF7);
     DMA_Cmd(DMA2_Stream7, ENABLE);
+
+    // 等待 DMA 传输完成，确保命令完整发出、且 DMA 流释放
+    // （否则下一次发送时 DMA 可能还在忙，导致命令发不出去）
+    while (DMA_GetFlagStatus(DMA2_Stream7, DMA_FLAG_TCIF7) == RESET);
+    while (USART_GetFlagStatus(USART1, USART_FLAG_TC) == RESET);
+    USART_ClearFlag(USART1, USART_FLAG_TC);
 }
 
 // ================== 匹配与接收 ==================
@@ -298,6 +307,56 @@ bool esp_at_get_weather(weather_info_t *weather)
     return parse_weather_response(esp_at_get_response(), weather);
 }
 
+// ================== 阶段2：MQTT ==================
+
+// 发布消息到云端主题
+bool esp_at_mqtt_publish(const char *topic, const char *payload)
+{
+    if (topic == NULL || payload == NULL)
+        return false;
+
+    snprintf(tx_buf, sizeof(tx_buf),
+             "{\"cmd\":\"mqtt_publish\",\"params\":{\"topic\":\"%s\",\"payload\":\"%s\"}}\n",
+             topic, payload);
+
+    return esp_at_write_command(tx_buf, 2000);
+}
+
+// 订阅云端主题，注册事件回调
+bool esp_at_mqtt_subscribe(const char *topic, esp_mqtt_event_cb_t callback)
+{
+    if (topic == NULL)
+        return false;
+
+    mqtt_event_cb = callback;   // 注册回调（收到云端消息时在中断里调用）
+
+    snprintf(tx_buf, sizeof(tx_buf),
+             "{\"cmd\":\"mqtt_subscribe\",\"params\":{\"topic\":\"%s\"}}\n",
+             topic);
+
+    return esp_at_write_command(tx_buf, 2000);
+}
+
+// 解析事件帧：{"event":"mqtt_message","data":{"topic":"...","payload":"..."}}
+static void handle_mqtt_event(const char *response)
+{
+    if (mqtt_event_cb == NULL)
+        return;
+
+    esp_mqtt_event_t event;
+    memset(&event, 0, sizeof(event));
+
+    const char *p;
+
+    p = strstr(response, "\"topic\":\"");
+    if (p) { p += strlen("\"topic\":\""); sscanf(p, "%63[^\"]", event.topic); }
+
+    p = strstr(response, "\"payload\":\"");
+    if (p) { p += strlen("\"payload\":\""); sscanf(p, "%63[^\"]", event.payload); }
+
+    mqtt_event_cb(&event);   // 调用用户在应用层注册的回调
+}
+
 // ================== 串口接收中断 ==================
 
 void USART1_IRQHandler(void)
@@ -310,13 +369,24 @@ void USART1_IRQHandler(void)
             if (rxbuf[rxlen - 1] == '\n')        // 收满一帧（一行 JSON）
             {
                 rxbuf[rxlen] = '\0';
-                at_ack_t ack = match_response(rxbuf);
-                if (ack != ACK_NONE)
+
+                // 优先判断是否是 ESP32 主动推送的事件帧（event 字段）
+                if (strstr(rxbuf, "\"event\":\"mqtt_message\""))
                 {
-                    rxack = ack;
-                    BaseType_t pxHigherPriorityTaskWoken;
-                    xSemaphoreGiveFromISR(at_ack_sempahore, &pxHigherPriorityTaskWoken);
-                    portYIELD_FROM_ISR(pxHigherPriorityTaskWoken);
+                    // 云端下发的 MQTT 消息：调用注册的回调（事件帧没有 result，不触发信号量）
+                    handle_mqtt_event(rxbuf);
+                }
+                else
+                {
+                    // 普通命令响应：匹配 result，唤醒等待的命令发送者
+                    at_ack_t ack = match_response(rxbuf);
+                    if (ack != ACK_NONE)
+                    {
+                        rxack = ack;
+                        BaseType_t pxHigherPriorityTaskWoken;
+                        xSemaphoreGiveFromISR(at_ack_sempahore, &pxHigherPriorityTaskWoken);
+                        portYIELD_FROM_ISR(pxHigherPriorityTaskWoken);
+                    }
                 }
             }
         }

@@ -162,6 +162,15 @@ static void inner_update(void)
         return;
     }
     
+    // 阶段2：温湿度上报云端（每次读数都发布，手机实时可见，也相当于心跳）
+    {
+        char payload[16];
+        snprintf(payload, sizeof(payload), "%.1f", temperature);
+        esp_at_mqtt_publish("device/weatherclock/temperature", payload);
+        snprintf(payload, sizeof(payload), "%.1f", humidity);
+        esp_at_mqtt_publish("device/weatherclock/humidity", payload);
+    }
+
     if (temperature == last_temperature && humidity == last_humidity)
     {
         return;
@@ -198,6 +207,22 @@ static void outdoor_update(void)
     
     main_page_redraw_outdoor_temperature(weather.temperature);
     main_page_redraw_outdoor_weather_icon(weather.weather_code);
+}
+
+// ===== 阶段2：MQTT 云端命令回调（收到云端消息时由 esp_at 中断触发） =====
+static void on_mqtt_event(esp_mqtt_event_t *event)
+{
+    printf("[MQTT] cmd on %s: %s\n", event->topic, event->payload);
+
+    // 示例：云端发 "led_on" / "led_off" 命令（可扩展成任意业务动作）
+    if (strstr(event->payload, "led_on"))
+    {
+        printf("[MQTT] -> LED ON\n");
+    }
+    else if (strstr(event->payload, "led_off"))
+    {
+        printf("[MQTT] -> LED OFF\n");
+    }
 }
 
 // 一个"无参函数指针"类型
@@ -241,6 +266,9 @@ void app_init(void)
     workqueue_run(app_work, wifi_update);
     workqueue_run(app_work, inner_update);
     workqueue_run(app_work, outdoor_update);
+
+    // 阶段2：订阅云端命令主题（下发的命令通过 on_mqtt_event 回调处理）
+    esp_at_mqtt_subscribe("device/weatherclock/command", on_mqtt_event);
     
     // 启动所有定时器
     xTimerStart(time_update_timer, 0);

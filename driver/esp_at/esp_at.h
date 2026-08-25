@@ -34,4 +34,22 @@ bool esp_at_sntp_init(void);
 bool esp_at_sntp_get_time(esp_date_time_t *date);
 bool esp_at_get_weather(weather_info_t *weather);
 
+// ===== 阶段2：MQTT 上云 =====
+
+// 云端下发的 MQTT 消息（事件）
+typedef struct
+{
+    char topic[64];    // 主题
+    char payload[64];  // 消息内容
+} esp_mqtt_event_t;
+
+// MQTT 事件回调函数类型
+typedef void (*esp_mqtt_event_cb_t)(esp_mqtt_event_t *event);
+
+// 发布消息到云端主题
+bool esp_at_mqtt_publish(const char *topic, const char *payload);
+
+// 订阅云端主题（收到消息通过 callback 回调）
+bool esp_at_mqtt_subscribe(const char *topic, esp_mqtt_event_cb_t callback);
+
 #endif /* __ESP_AT_H__ */

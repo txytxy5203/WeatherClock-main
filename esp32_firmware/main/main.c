@@ -12,6 +12,7 @@
 #include "esp_sntp.h"
 #include "esp_http_client.h"
 #include "esp_crt_bundle.h"
+#include "mqtt_client.h"
 #include "nvs_flash.h"
 #include "esp_log.h"
 #include "cJSON.h"
@@ -27,7 +28,21 @@
 #define WEATHER_API_KEY   "Ss_8ytiwxamlWJup0"
 #define WEATHER_API_CITY  "shanghai"
 
+// WiFi 凭据（直接固化在 ESP32 固件里，开机自动连 + 断线自动重连）
+#define WIFI_SSID         "txy"
+#define WIFI_PASS         "66666666"
+
+// MQTT Broker（阶段2：先用公共测试 Broker，零注册；正式上云再换阿里云）
+#define MQTT_BROKER_URI   "mqtt://broker.emqx.io:1883"
+// MQTT 客户端 ID（尽量唯一，避免和别人的设备冲突）
+#define MQTT_CLIENT_ID    "weatherclock_esp32c3"
+
 static const char *TAG = "weather_agent";
+
+// ============ MQTT（阶段2 新增） ============
+static esp_mqtt_client_handle_t mqtt_client = NULL;
+// STM32 通过 mqtt_subscribe 命令订阅的唯一主题（供 MQTT 回调转发事件）
+static char mqtt_sub_topic[64] = "";
 
 // ============ 串口收/发 ============
 
@@ -56,7 +71,7 @@ static void send_err(const char *cmd, const char *err)
 
 // ============ 命令处理 ============
 
-// 1. connect_wifi
+// 1. connect_wifi（WiFi 已在固件内置并自动连接，此命令仅作兼容保留）
 static void handle_connect_wifi(cJSON *params)
 {
     cJSON *ssid = cJSON_GetObjectItem(params, "ssid");
@@ -67,38 +82,13 @@ static void handle_connect_wifi(cJSON *params)
         return;
     }
 
+    // 更新 WiFi 凭据（如果和内置不同），但不阻塞等待
     wifi_config_t wifi_config = { 0 };
     strncpy((char *)wifi_config.sta.ssid, ssid->valuestring, sizeof(wifi_config.sta.ssid) - 1);
     strncpy((char *)wifi_config.sta.password, pwd->valuestring, sizeof(wifi_config.sta.password) - 1);
-
     esp_wifi_set_config(WIFI_IF_STA, &wifi_config);
-    esp_err_t ret = esp_wifi_connect();
-    if (ret != ESP_OK)
-    {
-        send_err("connect_wifi", "connect fail");
-        return;
-    }
 
-    // 等待真正连接成功（最多 10 秒）
-    wifi_ap_record_t ap;
-    int timeout = 100;
-    while (timeout-- > 0)
-    {
-        if (esp_wifi_sta_get_ap_info(&ap) == ESP_OK)
-            break;
-        vTaskDelay(pdMS_TO_TICKS(100));
-    }
-
-    if (timeout <= 0)
-    {
-        send_err("connect_wifi", "connect timeout");
-        return;
-    }
-
-    // WiFi 已连上，重启 SNTP 并等待首次时间同步完成
-    esp_sntp_restart();
-    vTaskDelay(pdMS_TO_TICKS(2000));
-
+    // 立即返回成功，不阻塞串口接收任务
     send_ok("connect_wifi");
 }
 
@@ -231,6 +221,96 @@ static void handle_get_weather(void)
     send_frame(buf);
 }
 
+// ---------- 5. MQTT（阶段2） ----------
+
+// MQTT 事件回调：在连接成功 / 收到消息时被框架自动调用
+static void mqtt_event_handler(void *handler_args, esp_event_base_t base,
+                                int32_t event_id, void *event_data)
+{
+    esp_mqtt_event_handle_t event = event_data;
+
+    switch ((esp_mqtt_event_id_t)event_id)
+    {
+    case MQTT_EVENT_CONNECTED:
+        ESP_LOGI(TAG, "MQTT connected");
+        // 若 STM32 已订阅过主题，重连后要重新订阅
+        if (mqtt_sub_topic[0] != '\0')
+        {
+            esp_mqtt_client_subscribe(mqtt_client, mqtt_sub_topic, 0);
+        }
+        break;
+
+    case MQTT_EVENT_DATA:
+        // 云端下发命令：以事件帧转发给 STM32
+        ESP_LOGI(TAG, "MQTT data on %.*s: %.*s",
+                 event->topic_len, event->topic,
+                 event->data_len, event->data);
+
+        {
+            char buf[256];
+            snprintf(buf, sizeof(buf),
+                     "{\"event\":\"mqtt_message\",\"data\":{\"topic\":\"%.*s\",\"payload\":\"%.*s\"}}",
+                     event->topic_len, event->topic,
+                     event->data_len, event->data);
+            send_frame(buf);
+        }
+        break;
+
+    default:
+        break;
+    }
+}
+
+// 初始化并启动 MQTT 客户端
+static void mqtt_init(void)
+{
+    esp_mqtt_client_config_t mqtt_cfg = {
+        .broker.address.uri = MQTT_BROKER_URI,
+        .credentials.client_id = MQTT_CLIENT_ID,
+    };
+
+    mqtt_client = esp_mqtt_client_init(&mqtt_cfg);
+    esp_mqtt_client_register_event(mqtt_client, ESP_EVENT_ANY_ID, mqtt_event_handler, NULL);
+    esp_mqtt_client_start(mqtt_client);
+}
+
+// 命令：mqtt_publish —— STM32 请求把数据发布到云端主题
+static void handle_mqtt_publish(cJSON *params)
+{
+    cJSON *topic = cJSON_GetObjectItem(params, "topic");
+    cJSON *payload = cJSON_GetObjectItem(params, "payload");
+    if (!topic || !payload)
+    {
+        send_err("mqtt_publish", "bad params");
+        return;
+    }
+
+    int msg_id = esp_mqtt_client_publish(mqtt_client, topic->valuestring,
+                                         payload->valuestring, 0, 0, 0);
+    if (msg_id >= 0)
+        send_ok("mqtt_publish");
+    else
+        send_err("mqtt_publish", "publish fail");
+}
+
+// 命令：mqtt_subscribe —— STM32 请求订阅云端主题（收命令）
+static void handle_mqtt_subscribe(cJSON *params)
+{
+    cJSON *topic = cJSON_GetObjectItem(params, "topic");
+    if (!topic)
+    {
+        send_err("mqtt_subscribe", "bad params");
+        return;
+    }
+
+    strncpy(mqtt_sub_topic, topic->valuestring, sizeof(mqtt_sub_topic) - 1);
+    int msg_id = esp_mqtt_client_subscribe(mqtt_client, mqtt_sub_topic, 0);
+    if (msg_id >= 0)
+        send_ok("mqtt_subscribe");
+    else
+        send_err("mqtt_subscribe", "subscribe fail");
+}
+
 // 解析一帧 JSON，分派到对应命令
 static void process_frame(const char *frame)
 {
@@ -269,6 +349,16 @@ static void process_frame(const char *frame)
     else if (strcmp(cmd->valuestring, "get_weather") == 0)
     {
         handle_get_weather();
+    }
+    else if (strcmp(cmd->valuestring, "mqtt_publish") == 0)
+    {
+        if (params) handle_mqtt_publish(params);
+        else send_err("mqtt_publish", "bad params");
+    }
+    else if (strcmp(cmd->valuestring, "mqtt_subscribe") == 0)
+    {
+        if (params) handle_mqtt_subscribe(params);
+        else send_err("mqtt_subscribe", "bad params");
     }
     else
     {
@@ -321,7 +411,31 @@ static void uart_init(void)
     uart_set_pin(UART_PORT, UART_TX_PIN, UART_RX_PIN, UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE);
 }
 
-// 初始化 WiFi（只启动驱动，不连接；连接由 connect_wifi 命令触发）
+// WiFi 事件处理：连接、断线重连
+static void wifi_event_handler(void *arg, esp_event_base_t event_base,
+                               int32_t event_id, void *event_data)
+{
+    if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_STA_START)
+    {
+        ESP_LOGI(TAG, "wifi connecting to %s", WIFI_SSID);
+        esp_wifi_connect();
+    }
+    else if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_STA_DISCONNECTED)
+    {
+        ESP_LOGI(TAG, "wifi disconnected, retry...");
+        esp_wifi_connect();   // 断线自动重连
+    }
+    else if (event_base == IP_EVENT && event_id == IP_EVENT_STA_GOT_IP)
+    {
+        ip_event_got_ip_t *event = (ip_event_got_ip_t *)event_data;
+        ESP_LOGI(TAG, "got ip:" IPSTR, IP2STR(&event->ip_info.ip));
+
+        // 拿到 IP 后重启 SNTP，确保时间能同步（否则 SNTP 要默认等很久才重试）
+        esp_sntp_restart();
+    }
+}
+
+// 初始化 WiFi：自动连接 + 断线重连
 static void wifi_init(void)
 {
     esp_netif_init();
@@ -330,8 +444,19 @@ static void wifi_init(void)
 
     wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFAULT();
     esp_wifi_init(&cfg);
+
+    // 注册 WiFi/IP 事件
+    esp_event_handler_instance_register(WIFI_EVENT, ESP_EVENT_ANY_ID, &wifi_event_handler, NULL, NULL);
+    esp_event_handler_instance_register(IP_EVENT, IP_EVENT_STA_GOT_IP, &wifi_event_handler, NULL, NULL);
+
+    // 配置 WiFi 凭据
+    wifi_config_t wifi_config = { 0 };
+    strncpy((char *)wifi_config.sta.ssid, WIFI_SSID, sizeof(wifi_config.sta.ssid) - 1);
+    strncpy((char *)wifi_config.sta.password, WIFI_PASS, sizeof(wifi_config.sta.password) - 1);
+    esp_wifi_set_config(WIFI_IF_STA, &wifi_config);
+
     esp_wifi_set_mode(WIFI_MODE_STA);
-    esp_wifi_start();
+    esp_wifi_start();   // 启动后 WIFI_EVENT_STA_START 事件会触发，自动 connect
 }
 
 // 初始化 SNTP（网络校时）
@@ -353,6 +478,7 @@ void app_main(void)
     wifi_init();
     init_sntp();
     uart_init();
+    mqtt_init();
 
     ESP_LOGI(TAG, "firmware started");
 
