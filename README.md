@@ -275,8 +275,8 @@ void ui_write_string(uint16_t x, uint16_t y, const char *str, uint16_t color, ui
 
 # 已完成的升级（2026-08）
 
-- [x] ? ESP32 改用 ESP-IDF 自研固件 + 自定义 JSON 串口协议（替换 AT 指令）
-- [x] ? MQTT 上云（上报温湿度 + 接收云端命令，公共 Broker 验证通过）
+- ? ESP32 改用 ESP-IDF 自研固件 + 自定义 JSON 串口协议（替换 AT 指令）
+- ? MQTT 上云（上报温湿度 + 接收云端命令，公共 Broker 验证通过）
 
 # 待升级
 
