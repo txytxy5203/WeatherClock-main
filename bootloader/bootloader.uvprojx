@@ -390,6 +390,16 @@
               <FileType>1</FileType>
               <FilePath>.\main.c</FilePath>
             </File>
+            <File>
+              <FileName>crc32.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>.\crc32.c</FilePath>
+            </File>
+            <File>
+              <FileName>w25q16.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>.\w25q16.c</FilePath>
+            </File>
           </Files>
         </Group>
         <Group>
@@ -424,6 +434,11 @@
               <FileName>stm32f4xx_usart.c</FileName>
               <FileType>1</FileType>
               <FilePath>..\firmware\driver\src\stm32f4xx_usart.c</FilePath>
+            </File>
+            <File>
+              <FileName>stm32f4xx_spi.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>..\firmware\driver\src\stm32f4xx_spi.c</FilePath>
             </File>
           </Files>
         </Group>
