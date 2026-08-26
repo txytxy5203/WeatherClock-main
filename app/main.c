@@ -1,3 +1,4 @@
+#include "stm32f4xx.h"
 #include "FreeRTOS.h"
 #include "task.h"
 #include "workqueue.h"
@@ -41,6 +42,10 @@ static void main_init(void *param)
 
 int main(void)
 {
+    /* IAP：APP 被放在 0x08008000，必须先重定位中断向量表。
+       注意：必须在任何外设/中断初始化之前设置，否则中断会跳到错误地址。 */
+    SCB->VTOR = 0x08000000UL | 0x8000UL;   // FLASH_BASE | APP_OFFSET
+
     board_lowlevel_init();
     workqueue_init();
 

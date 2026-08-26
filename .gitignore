@@ -12,3 +12,10 @@ esp32_firmware/sdkconfig
 # IDE generated
 esp32_firmware/.clangd
 esp32_firmware/.vscode/
+
+# bootloader project (Keil 编译产物，保留 main.c 与工程文件)
+bootloader/DebugConfig/
+bootloader/Listings/
+bootloader/Objects/
+bootloader/RTE/
+bootloader/*.uvguix.*
