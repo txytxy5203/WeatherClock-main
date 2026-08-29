@@ -1,115 +1,260 @@
-# 天气时钟
+# STM32F407 物联网天气时钟
 
-基于 STM32F407 做的物联网天气时钟，一开始只是想点个屏，后来陆陆续续把温湿度、ESP32 联网、MQTT 上云、OTA 升级都加进来了，算是把一个"看天气的小东西"做成了一个比较完整的练手项目。
-
-主控是 STM32F407VET6，跑 FreeRTOS。显示用 ST7789，室内温湿度用 AHT20，联网靠 ESP32-C3（自研 JSON 协议，不是 AT 指令），最后用 MQTT 把数据报上云。
-
----
-
-## 硬件
-
-- STM32F407VET6（512KB Flash）
-- ST7789 240x320 彩屏（SPI2）
-- AHT20 温湿度传感器（I2C2）
-- ESP32-C3（USART1，跑自研固件）
-- W25Q16（SPI1，给 OTA 暂存固件用）
-- 按键、LED 若干
-
-<!-- TODO: 这里补一张硬件接线图，我还没画 -->
-
----
-
-## 软件结构
-
-工程里分了 Bootloader 和 APP 两个 Keil 工程，另外 ESP32 固件是单独一个 ESP-IDF 工程。
+一个基于 STM32F407 + FreeRTOS 的物联网天气时钟，从零开始实现，最终具备：彩屏多任务 UI、室内外温湿度/天气实时显示、MQTT 上云、以及断电安全的 WiFi OTA 固件升级能力。
 
 ```
-app/              主程序（UI、WiFi、天气、业务定时器）
-bootloader/       IAP 引导程序（收固件、写 Flash、跳转）
-driver/           各个外设驱动
-esp32_firmware/   ESP32 固件（ESP-IDF，网络代理 + MQTT）
+┌──────────────────────────────────────────────────────────┐
+│                   STM32F407VET6 (主控)                    │
+│                                                          │
+│   FreeRTOS 多任务：启动任务(9) / UI任务(8) / 工作队列(5)    │
+│   + 5 路软件定时器：时间/温湿度/WiFi/天气/校时               │
+│                                                          │
+│   ┌─────────┐ ┌──────────┐ ┌─────────────┐               │
+│   │ ST7789  │ │  AHT20   │ │  UART1 ←─→  │               │
+│   │ 240x320 │ │  温湿度   │ │  ESP32-C3   │               │
+│   │  SPI2   │ │   I2C2   │ │ (网络代理)   │               │
+│   └─────────┘ └──────────┘ └──────┬──────┘               │
+│                                   │ WiFi                 │
+│                            ┌──────┴──────┐               │
+│                            │ 心知天气 API  │               │
+│                            │ MQTT Broker  │               │
+│                            │ (EMQX公共)   │               │
+│                            └─────────────┘               │
+└──────────────────────────────────────────────────────────┘
+```
+
+---
+
+## 1. 项目简介
+
+| 项目项 | 内容 |
+|--------|------|
+| 主控芯片 | STM32F407VET6（Cortex-M4，512KB Flash / 128KB+64KB RAM） |
+| 实时操作系统 | FreeRTOS（内核 + heap_4 动态内存） |
+| 显示 | ST7789 240×320 彩屏（SPI2，DMA 刷屏） |
+| 传感器 | AHT20 温湿度（I2C2） |
+| 网络模块 | ESP32-C3（UART1，自定义 JSON 协议） |
+| 外置存储 | W25Q16 SPI Flash（用于 OTA 固件暂存） |
+| 升级能力 | STM32 IAP Bootloader（断电安全 + CRC32 校验） |
+
+这个项目最大的特点是**跨硬件、跨协议、跨平台**：STM32 端用 FreeRTOS 组织多任务，ESP32 端用 ESP-IDF 自研固件，两端用自定义 JSON 串口协议解耦。整个系统经历了从"AT 指令"到"自研协议 + MQTT 上云"再到"WiFi OTA"的完整演进。
+
+---
+
+## 2. 软件架构
+
+### 2.1 整体分层
+
+```
+┌─────────────────────────────────────────────┐
+│ 应用层        业务逻辑：天气/温湿度/时间/OTA     │
+├─────────────────────────────────────────────┤
+│ 中间件层      FreeRTOS / 工作队列 / 软件定时器  │
+├─────────────────────────────────────────────┤
+│ 通信协议层    自定义JSON串口协议 / MQTT / HTTP  │
+├─────────────────────────────────────────────┤
+│ 驱动层        ST7789 / AHT20 / RTC / ESP32   │
+├─────────────────────────────────────────────┤
+│ 硬件层        STM32F407VET6 + 外设            │
+└─────────────────────────────────────────────┘
+```
+
+### 2.2 FreeRTOS 多任务架构
+
+| 任务 | 优先级 | 职责 | 说明 |
+|------|--------|------|------|
+| `main_init` | 9 | 系统初始化 | 开机后一次性执行，完成后自删 |
+| `ui` | 8 | 屏幕绘制 | 通过消息队列接收 UI 请求，串行刷屏 |
+| `work_func` | 5 | 工作队列 | 承接慢速阻塞任务（传感器/网络），避免阻塞实时任务 |
+| `ota` | 4 | OTA 升级 | 低优先级，等待云端升级指令 |
+
+另外有 5 路软件定时器分别驱动：时间刷新（1s）、温湿度采集（3s）、WiFi 监测（5s）、天气更新（1min）、网络校时（1h）。
+
+### 2.3 STM32 ? ESP32 通信协议
+
+采用自定义**单行 JSON 帧**协议，替代传统 AT 指令：
+
+```
+请求（STM32 → ESP32）：
+{"cmd":"get_weather","params":{},"seq":1}
+
+响应（ESP32 → STM32）：
+{"cmd":"get_weather","result":"ok","data":{"city":"Shanghai","weather":"Cloudy","code":"4","temperature":"30"}}
+
+事件（ESP32 → STM32，云端推送）：
+{"event":"mqtt_message","data":{"topic":"device/weatherclock/command","payload":"led_on"}}
+```
+
+选择 JSON 文本帧的原因：
+1. 自描述、易调试，可复用串口"按行解析"机制
+2. 天气钟数据量小，JSON 的效率损失可忽略
+3. 对比二进制帧，不易"错一位全乱"
+
+底层传输机制：STM32 端 **DMA 发送 + 二值信号量等待响应 + 中断按行解析**；ESP32 端 **UART 中断接收 + 独立任务处理**。
+
+---
+
+## 3. 核心功能实现
+
+### 3.1 屏幕驱动（ST7789）
+
+- **SPI2 + DMA1_Stream4**：整帧像素数据由 DMA 搬运，CPU 不逐字节参与
+- **二值信号量同步**：DMA 传输完成中断 `xSemaphoreGiveFromISR` 唤醒等待任务
+- **工作队列 + UI 队列双层缓冲**：业务任务只发"绘制请求"，UI 任务串行执行，避免屏写入竞争
+
+### 3.2 温湿度采集（AHT20）
+
+- I2C2 通信，启动测量 → 等待 → 读取分步完成
+- 每 3 秒采集一次，通过工作队列避免阻塞高优先级任务
+- 采集结果同时：① 更新屏幕 ② 经 MQTT 上报云端
+
+### 3.3 网络功能（ESP32）
+
+- **WiFi 连接**：ESP32 固件内置 SSID/密码，开机自动连 + 断线自动重连
+- **SNTP 校时**：WiFi 拿到 IP 后重启 SNTP，同步成功后才返回有效时间（避免 1970 错误时间）
+- **天气获取**：ESP32 发起 HTTPS 请求，心知天气 API，带证书验证（TLS）
+- **MQTT 上云**：
+  - 上报主题：`device/weatherclock/temperature`、`device/weatherclock/humidity`
+  - 命令主题：`device/weatherclock/command`
+  - 支持双向：温度上报 + 云端命令下发
+
+### 3.4 OTA 固件升级（三阶段演进）
+
+```
+阶段A：串口 IAP —— Bootloader 收固件 → 写内部Flash → 跳转
+阶段B：断电安全 —— W25Q16 暂存 + CRC32 校验 + 中断环形缓冲
+阶段C：WiFi OTA —— ESP32 下载固件 → UART 转发 → STM32 自更新
+```
+
+**完整 OTA 流程**：
+
+```
+① MQTTX 发命令 "ota:http://192.168.x.x:8000/stm32f407.bin"
+② STM32 收到 → 解析 URL → 发给 ESP32
+③ ESP32 HTTP 下载固件 → 流式写入 ota_cache 分区
+④ STM32 软件复位 → 进 Bootloader
+⑤ ESP32 检测到 "BOOTLOADER" → 发 U + 大小 + 固件 + CRC32
+⑥ Bootloader 收固件 → W25Q16 暂存 → CRC 校验 → 搬内部Flash
+⑦ 复位重启 → 跳转新 APP
+```
+
+**Flash 分区规划（512KB）**：
+
+```
+0x08000000 ┌─────────────┐
+           │ Bootloader   │ 32KB
+0x08008000 ├─────────────┤
+           │ APP 应用     │ 480KB
+0x0807FFFF └─────────────┘
+```
+
+---
+
+## 4. 关键技术点
+
+### 4.1 IAP 中断向量表重定位
+
+APP 被放在 0x08008000 后，向量表必须跟着挪：
+
+```c
+SCB->VTOR = 0x08000000UL | 0x8000UL;  // main() 第一行，任何外设初始化之前
+```
+
+### 4.2 并发安全
+
+项目踩过并修复了两个 FreeRTOS 并发经典坑：
+
+| 坑 | 危害 | 修复 |
+|----|------|------|
+| 中断里调 printf | I/O 锁重入死锁，整个系统卡死 | 回调里只设标志，打印留给任务 |
+| 多任务共享全局缓冲区未加锁 | 命令串扰、数据错乱 | 局部栈缓冲 + 互斥量 tx_mutex |
+
+### 4.3 CRC32 校验
+
+- 采用标准 CRC-32（IEEE 802.3），多项式 0xEDB88320
+- **增量接口**：固件 294KB 塞不进 RAM，分块 `crc32_update` 边收边算
+- STM32 端 C 语言实现与 Python 端 `zlib.crc32` 完全一致
+
+### 4.4 串口高速接收
+
+115200 波特率下约 87?s/字节，写 Flash 需要 1~3ms/页，**轮询接收会丢数据**。方案：
+- RX 用**中断 + 环形缓冲区**，中断快速存字节，主循环从容取
+- 消除 overrun，保证固件传输完整
+
+---
+
+## 5. 问题排查记录
+
+整个开发过程中踩坑无数，挑最有代表性的记录：
+
+| # | 问题 | 根因 | 解决 |
+|---|------|------|------|
+| 1 | LED 不亮 | `led_desc_t` 没初始化就解引用（野指针） | 用实体结构体再取地址 |
+| 2 | 卡在 LSE | 板子没焊 32.768kHz 晶振 | 改用内部 LSI |
+| 3 | ST7789 偏色 | 初始化序列第二个 gamma 写错 | 0xE0 → 0xE1 |
+| 4 | AHT20 读 0xFF | GPIO 开漏 + 漏 I2C_Cmd | 推挽 + 补使能 |
+| 5 | AT 乱码 | AT 命令在 UART1，USB 口是 UART0 | 接线到 GPIO6/7 |
+| 6 | 固件超 1MB | MQTT/TLS 后固件变大 | 自定义分区表扩到 2M |
+| 7 | 时间慢 8 小时 | SNTP 返回 UTC 没设时区 | `setenv("TZ","CST-8")` |
+| 8 | 收不到 ESP32 响应 | 多任务共享 tx_buf 未加锁 | 局部缓冲 + 互斥量 |
+| 9 | OTA 后 STM32 `AT init failed` | bootloader 热跳转，USART1 状态残留 | 升级完 `NVIC_SystemReset()` |
+| 10 | URL 带换行 → JSON 帧截断 | MQTT payload 末尾带 \n | 解析时去 \r\n |
+
+---
+
+## 6. 项目演进历程
+
+```
+v1.0  FreeRTOS 多任务 + ST7789 点阵 UI + AHT20 温湿度
+v2.0  ESP32 AT 指令联网：WiFi/SNTP/天气（JSON 解析）
+v3.0  自研 JSON 协议替代 AT + ESP32 独立固件（ESP-IDF）
+v4.0  MQTT 上云：温湿度上报 + 云端命令下发
+v5.0  STM32 IAP 串口升级（Bootloader + 向量表重定位）
+v6.0  IAP 断电安全（W25Q16 暂存 + CRC32 + 中断环形缓冲）
+v7.0  WiFi OTA（ESP32 下载固件 + UART 转发 + STM32 自更新）
+```
+
+---
+
+## 7. 环境与工具
+
+| 项目 | 工具 |
+|------|------|
+| STM32 开发 | Keil MDK（AC5 编译器）+ ST-Link |
+| ESP32 开发 | ESP-IDF v5.2.7 + VSCode 插件 (RISC-V) |
+| 版本管理 | Git + GitHub（feature 分支开发） |
+| 测试工具 | MQTTX、SSCOM、Python 脚本 |
+
+---
+
+## 8. 目录结构
+
+```
+app/              主程序（UI、WiFi、天气、业务定时器、OTA触发）
+bootloader/       IAP 引导程序（收固件、写Flash、跳转 + W25Q16/CRC32）
+driver/           各外设驱动（st7789/aht20/rtc/esp_at/...）
+esp32_firmware/   ESP32 固件（ESP-IDF，网络代理 + MQTT + OTA分发）
 firmware/         STM32 标准外设库 + CMSIS
-tools/            upgrade.py 升级脚本
+mdk/              Keil APP 工程
+third_lib/        FreeRTOS
+tools/            Python 升级脚本等
 ```
 
-APP 这边用的 FreeRTOS，分了三个任务：启动任务（9）、UI 绘制任务（8）、工作队列（5），另外 5 个软件定时器分别管时间刷新、温湿度采集、WiFi 监测、天气更新、网络校时。
+---
+
+## 9. 技术栈总结
+
+- **RTOS**：FreeRTOS 多任务、优先级调度、消息队列、二值信号量/互斥量、软件定时器
+- **通信**：UART DMA、中断 + 环形缓冲、自定义 JSON 帧协议、MQTT
+- **嵌入式**：STM32 标准库、IAP/OTA、中断向量表重定位、CRC32、Flash 分区
+- **网络**：ESP-IDF、WiFi、HTTPS/TLS、SNTP、MQTT、HTTP
+- **工具**：Keil、ST-Link、ESP-IDF、Git、Python、VSCode
 
 ---
 
-## 做完的功能
+## 10. 后续规划
 
-- 时间显示 + SNTP 网络校时（之前踩了时区的坑，现在时间是对的）
-- 室内温湿度（AHT20，3 秒刷一次）
-- 天气信息（心知天气 API，1 分钟拉一次）
-- MQTT 上云：温湿度上报 + 云端命令下发（公共 Broker 验证过）
-- STM32 IAP 升级：串口收固件 + 写 Flash + 跳转，支持断电安全（W25Q16 暂存 + CRC32 校验）
-
----
-
-## 踩过的坑
-
-写的时候断断续续踩了不少，挑几个印象深的记一下，免得以后忘了。
-
-### 驱动相关
-
-- **LED 不亮**：一开始 `led_desc_t led;` 就直接 `led->Port = ...`，后来才反应过来 led_desc_t 是指针类型，没初始化就解引用，等于往野指针写。改成实体结构体再取地址就没问题了。
-- **卡死在 LSE**：`while(LSERDY)` 一直等不到，板子上根本没焊 32.768k 晶振，改成内部 LSI 时钟解决的。精度差一点，但靠 SNTP 周期校准也够用。
-- **ST7789 偏色**：能亮能显示，就是颜色怪。查了半天是初始化序列里第二个 gamma 寄存器写成 0xE0 了，应该是 0xE1。
-- **AHT20 读回来全 0xFF**：两个原因，GPIO 用了开漏（SPI/I2C 的 SCL、SDA 要用推挽），还漏了 `I2C_Cmd` 使能。
-- **AHT20 初始化失败**：aht20_read 里等错事件了，接收方向应该等 `RECEIVER_MODE_SELECTED`，我写了 `TRANSMITTER_MODE_SELECTED`，超时不说，还没发 STOP，总线直接脏了。
-
-### ESP32 通信（还在用 AT 指令那会）
-
-- **发 AT 回乱码**：ESP32-C3 的 AT 命令在 UART1（GPIO6/GPIO7），USB 口是 UART0 只看日志，AT 发到 UART0 当然没反应。之前还跑去官方固件日志里确认过 tx:7 rx:6。
-- **AT 回 ERROR**：USART1 和 USART2 混着用了，DMA 也用错流了。USART1_TX 该用 DMA2_Stream7，当时写了 DMA1_Stream6。
-- **长命令失败**：短命令 OK，`AT+CWMODE=1` 这种长的就不行。原因是在发送之后才清零 rxlen，长命令的回显在发送过程中就进中断了，一清零把计数搞丢了。把清零挪到发送前。
-- **printf 和 ESP32 抢串口**：调试信息和 AT 命令挤在 USART1 上，开 debug 的时候 printf 的内容会被当成 AT 发出去。后来把调试串口迁到 USART2，和 ESP32 的 USART1 分开。
-
-### JSON 解析
-
-- **strstr 找不到字段**：心知天气返回的 JSON 冒号后面带空格，我没带空格去搜，找不到。加上接收缓冲没补 \0，strstr 会一直读到垃圾数据。两个都修了。
-
-### 自研协议 + ESP-IDF 阶段
-
-- **ESP-IDF 装环境**：一开始把"工具目录"和"源码目录"搞混了，报 idf.py 找不到。两个目录要并列，别嵌套。
-- **组件名变来变去**：SNTP 在 v5.2 里归到 lwip 了；MQTT 组件在 v5.2 里叫 `mqtt`，头文件叫 `mqtt_client.h`，不是网上老教程写的 `esp_mqtt`。这俩我都是直接翻 SDK 目录确认的。
-- **固件超 1MB**：加了 MQTT/TLS 之后固件涨到 1MB 多点，默认 factory 分区放不下，自定义 partitions.csv 把 factory 扩到 2M。后来发现还要把 flash size 从默认 2MB 改成 4MB。
-- **中文注释坑**：sdkconfig 和 Python 脚本里写中文注释，被存成 GBK，工具按 UTF-8 读就崩。以后配置文件、脚本一律只用英文注释。
-- **时间慢 8 小时**：SNTP 返回的是 UTC，没设时区，`setenv("TZ","CST-8")` 解决。
-- **ESP32 收不到命令**：STM32 的 `esp_at_usart_write` 少了 DMA 发送等待，DMA 还忙着，下一条命令发不出去。补上等 TCIF7 和 USART TC。
-- **WiFi 掉线不管了**：固件只启动 STA 不重连，跑久了联网全废。注册 WIFI_EVENT 断线重连，WiFi 凭据直接写死在固件里。
-- **命令处理阻塞**：handle_connect_wifi 里等连接 + 延时把串口接收任务卡住了，STM32 后续命令全超时。必须非阻塞。
-- **SNTP 重启时机**：改非阻塞的时候顺手把 esp_sntp_restart 删了，结果时间同步失败，HTTPS 证书校验又依赖时间，天气也跟着挂。在拿到 IP 的时候重启 SNTP 就好了。
-
-### IAP / OTA 阶段
-
-- **AC6 编译报 vfpcc**：新建 Keil 工程默认 AC6，老标准库是 AC5 写的，得把编译器切回 V5。
-- **擦 Flash 卡死**：STM32F4 的 Flash 扇区编号是间隔 8 的（Sector_2=0x10 ... Sector_7=0x38），我用 `sec++` 循环，擦到 17/18 这种非法扇区号，把 Bootloader 自己都有可能擦掉。改成 `sec += 8`。
-- **ISP 和 IAP 搞混**：原理图上 PA9/PA10 标的是 ISP 下载口，那是芯片 ROM 里固化的引导程序，固定 USART1。自己写的 Bootloader 是 IAP，串口随便挑。阶段 A/B 我用的 USART2，因为电脑 USB-TTL 一直接在那，不用去动 ESP32 的线。
-- **固件太大不能一次性算 CRC**：294KB 的固件，RAM 才 128+64KB，得用增量 CRC，边收边算。
-- **高速传输丢字节**：115200 满速发固件，轮询收 + 写 Flash 的等待会导致 overrun 丢字节。RX 改成中断 + 环形缓冲。
-
----
-
-## 还没做完 / 待补
-
-- [ ] WiFi OTA（阶段 C）：现在还是电脑串口发固件，想改成 ESP32 通过 WiFi 下载
-- [ ] LVGL 换屏（现在是自己写的点阵驱动）
-- [ ] MQTT 接阿里云 IoT（现在用的公共 Broker，阿里云个人用户开通好像受限了，没搞成）
-- [ ] cJSON + 配置存储（现在配置是写死的）
-
-<!-- TODO: 上面的内容我还没写，等做完再更新 -->
-
----
-
-## 怎么跑
-
-APP 工程在 `mdk/stm32f407.uvprojx`，Bootloader 在 `bootloader/bootloader.uvprojx`，ESP32 固件在 `esp32_firmware/`（需要装 ESP-IDF）。
-
-升级 APP 的话，先编译出 `mdk/Objects/stm32f407.bin`，然后：
-
-```
-python tools/upgrade.py
-```
-
-脚本里改好自己的串口号。具体协议见代码注释。
+- [ ] WiFi OTA 最后联调（修复版固件验证"升级后通信恢复"）
+- [ ] LVGL 图形界面（替代当前点阵驱动）
+- [ ] MQTT 接入阿里云 IoT（当前用公共 Broker）
+- [ ] cJSON + 配置存储（WiFi/城市等参数可配置）
