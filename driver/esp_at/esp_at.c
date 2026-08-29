@@ -9,7 +9,7 @@
 #include "stm32f4xx.h"
 #include "esp_at.h"
 
-#define ESP_AT_DEBUG    0
+#define ESP_AT_DEBUG    1
 
 // 应答类型（新协议只需区分 OK / ERROR / NONE）
 typedef enum
@@ -25,8 +25,8 @@ static uint32_t rxlen;          // 已接收字节数
 static at_ack_t rxack;          // 最近匹配到的应答类型
 static SemaphoreHandle_t at_ack_sempahore;  // 收发同步信号量
 
-// 发送帧缓存（独立于 rxbuf，避免原来"收发共用 rxbuf"的隐患）
-static char tx_buf[256];
+// 发送互斥量：多任务并发发命令时，串行化"发送+等响应"整段
+static SemaphoreHandle_t tx_mutex;
 
 // MQTT 事件回调（阶段2：ES32 主动推送云命令时调用，在中断里触发）
 static esp_mqtt_event_cb_t mqtt_event_cb = NULL;
@@ -144,8 +144,14 @@ static at_ack_t esp_at_usart_wait_receive(uint32_t timeout)
 }
 
 // 核心：发送一帧 JSON 命令，等待并返回是否 ok
+// 用互斥量保护"发送+等响应"整段，因为多任务会并发调用、共享 UART TX 和响应状态
 static bool esp_at_write_command(const char *frame, uint32_t timeout)
 {
+    bool result;
+    at_ack_t ack;
+
+    xSemaphoreTake(tx_mutex, portMAX_DELAY);
+
 #if ESP_AT_DEBUG
     printf("[PROTO] Send: %s\n", frame);
 #endif
@@ -155,13 +161,15 @@ static bool esp_at_write_command(const char *frame, uint32_t timeout)
     rxack = ACK_NONE;
 
     esp_at_usart_write(frame);
-    at_ack_t ack = esp_at_usart_wait_receive(timeout);
+    ack = esp_at_usart_wait_receive(timeout);
+    result = (ack == ACK_OK);
 
 #if ESP_AT_DEBUG
     printf("[PROTO] Resp: %s\n", rxbuf);
 #endif
 
-    return ack == ACK_OK;
+    xSemaphoreGive(tx_mutex);
+    return result;
 }
 
 static const char *esp_at_get_response(void)
@@ -187,6 +195,9 @@ bool esp_at_init(void)
     at_ack_sempahore = xSemaphoreCreateBinary();
     configASSERT(at_ack_sempahore);
 
+    tx_mutex = xSemaphoreCreateMutex();
+    configASSERT(tx_mutex);
+
     esp_at_lowlevel_init();
 
     if (!esp_at_wait_boot(3000))
@@ -203,15 +214,16 @@ bool esp_at_wifi_init(void)
 
 bool esp_at_connect_wifi(const char *ssid, const char *pwd, const char *mac)
 {
+    char frame[192];
     (void)mac;
     if (ssid == NULL || pwd == NULL)
         return false;
 
-    snprintf(tx_buf, sizeof(tx_buf),
+    snprintf(frame, sizeof(frame),
              "{\"cmd\":\"connect_wifi\",\"params\":{\"ssid\":\"%s\",\"pwd\":\"%s\"}}\n",
              ssid, pwd);
 
-    return esp_at_write_command(tx_buf, 5000);
+    return esp_at_write_command(frame, 5000);
 }
 
 // 解析 get_wifi_info 的响应
@@ -312,29 +324,45 @@ bool esp_at_get_weather(weather_info_t *weather)
 // 发布消息到云端主题
 bool esp_at_mqtt_publish(const char *topic, const char *payload)
 {
+    char frame[192];
     if (topic == NULL || payload == NULL)
         return false;
 
-    snprintf(tx_buf, sizeof(tx_buf),
+    snprintf(frame, sizeof(frame),
              "{\"cmd\":\"mqtt_publish\",\"params\":{\"topic\":\"%s\",\"payload\":\"%s\"}}\n",
              topic, payload);
 
-    return esp_at_write_command(tx_buf, 2000);
+    return esp_at_write_command(frame, 2000);
 }
 
 // 订阅云端主题，注册事件回调
 bool esp_at_mqtt_subscribe(const char *topic, esp_mqtt_event_cb_t callback)
 {
+    char frame[128];
     if (topic == NULL)
         return false;
 
     mqtt_event_cb = callback;   // 注册回调（收到云端消息时在中断里调用）
 
-    snprintf(tx_buf, sizeof(tx_buf),
+    snprintf(frame, sizeof(frame),
              "{\"cmd\":\"mqtt_subscribe\",\"params\":{\"topic\":\"%s\"}}\n",
              topic);
 
-    return esp_at_write_command(tx_buf, 2000);
+    return esp_at_write_command(frame, 2000);
+}
+
+// 请求 ESP32 下载固件并准备升级（下载完返回 true；下载可能耗时几秒，timeout 给足）
+bool esp_at_ota_start(const char *url)
+{
+    char frame[256];
+    if (url == NULL)
+        return false;
+
+    snprintf(frame, sizeof(frame),
+             "{\"cmd\":\"ota_start\",\"params\":{\"url\":\"%s\"}}\n",
+             url);
+
+    return esp_at_write_command(frame, 30000);
 }
 
 // 解析事件帧：{"event":"mqtt_message","data":{"topic":"...","payload":"..."}}

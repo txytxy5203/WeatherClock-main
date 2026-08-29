@@ -4,5 +4,5 @@ idf_component_register(
     INCLUDE_DIRS "."
     REQUIRES nvs_flash esp_wifi esp_event esp_netif
               esp_http_client lwip json driver mbedtls
-              mqtt
+              mqtt esp_partition esp_timer
 )

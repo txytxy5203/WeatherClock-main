@@ -12,6 +12,7 @@
 #include "esp_sntp.h"
 #include "esp_http_client.h"
 #include "esp_crt_bundle.h"
+#include "esp_partition.h"
 #include "mqtt_client.h"
 #include "nvs_flash.h"
 #include "esp_log.h"
@@ -43,6 +44,14 @@ static const char *TAG = "weather_agent";
 static esp_mqtt_client_handle_t mqtt_client = NULL;
 // STM32 通过 mqtt_subscribe 命令订阅的唯一主题（供 MQTT 回调转发事件）
 static char mqtt_sub_topic[64] = "";
+
+// ============ OTA（阶段C 新增） ============
+#define OTA_PARTITION_LABEL  "ota_cache"
+#define OTA_CHUNK_SIZE       256
+
+static uint32_t ota_size  = 0;                    // 固件大小（字节）
+static uint32_t ota_crc   = 0;                    // 固件 CRC32
+static const esp_partition_t *ota_part = NULL;    // 暂存固件的分区
 
 // ============ 串口收/发 ============
 
@@ -311,6 +320,237 @@ static void handle_mqtt_subscribe(cJSON *params)
         send_err("mqtt_subscribe", "subscribe fail");
 }
 
+// ============ 阶段C：OTA ============
+
+static TaskHandle_t uart_rx_task_handle = NULL;
+static volatile bool ota_active = false;   // OTA 期间为 true，接收任务主动让出
+
+// CRC32 增量（和 STM32 bootloader 完全一致的逐位算法）
+static uint32_t ota_crc32_update(uint32_t crc, const uint8_t *buf, uint32_t len)
+{
+    for (uint32_t i = 0; i < len; i++)
+    {
+        crc ^= buf[i];
+        for (int b = 0; b < 8; b++)
+        {
+            if (crc & 1u)
+                crc = (crc >> 1) ^ 0xEDB88320u;
+            else
+                crc >>= 1;
+        }
+    }
+    return crc;
+}
+
+// 逐字节匹配 token，超时返回 false
+static bool wait_uart_token(const char *token, uint32_t timeout_ms)
+{
+    size_t tlen = strlen(token);
+    size_t matched = 0;
+    TickType_t start = xTaskGetTickCount();
+    uint8_t c;
+
+    while (1)
+    {
+        int r = uart_read_bytes(UART_PORT, &c, 1, pdMS_TO_TICKS(50));
+        if (r == 1)
+        {
+            if (c == (uint8_t)token[matched])
+            {
+                matched++;
+                if (matched == tlen)
+                    return true;
+            }
+            else
+            {
+                matched = (c == (uint8_t)token[0]) ? 1 : 0;
+            }
+        }
+
+        if ((xTaskGetTickCount() - start) > pdMS_TO_TICKS(timeout_ms))
+            return false;
+    }
+}
+
+// HTTP 流式下载固件到 ota_cache 分区，并算 CRC
+static bool ota_download(const char *url)
+{
+    esp_http_client_config_t config = {
+        .url = url,
+        .crt_bundle_attach = esp_crt_bundle_attach,
+    };
+    esp_http_client_handle_t client = esp_http_client_init(&config);
+    if (!client)
+    {
+        ESP_LOGE(TAG, "ota http init fail");
+        return false;
+    }
+
+    if (esp_http_client_open(client, 0) != ESP_OK)
+    {
+        ESP_LOGE(TAG, "ota http open fail");
+        esp_http_client_cleanup(client);
+        return false;
+    }
+
+    int content_length = esp_http_client_fetch_headers(client);
+    if (content_length <= 0)
+    {
+        ESP_LOGE(TAG, "ota bad content length");
+        esp_http_client_cleanup(client);
+        return false;
+    }
+
+    ota_part = esp_partition_find_first(ESP_PARTITION_TYPE_DATA,
+                                        ESP_PARTITION_SUBTYPE_ANY,
+                                        OTA_PARTITION_LABEL);
+    if (!ota_part)
+    {
+        ESP_LOGE(TAG, "ota partition not found");
+        esp_http_client_cleanup(client);
+        return false;
+    }
+
+    if ((uint32_t)content_length > ota_part->size)
+    {
+        ESP_LOGE(TAG, "ota firmware too big for cache partition");
+        esp_http_client_cleanup(client);
+        return false;
+    }
+
+    esp_partition_erase_range(ota_part, 0, ota_part->size);
+
+    static uint8_t buf[OTA_CHUNK_SIZE];
+    uint32_t crc = 0xFFFFFFFFu;
+    uint32_t offset = 0;
+    int total = 0;
+
+    while (total < content_length)
+    {
+        int to_read = ((content_length - total) < OTA_CHUNK_SIZE)
+                        ? (content_length - total) : OTA_CHUNK_SIZE;
+        int r = esp_http_client_read(client, (char *)buf, to_read);
+        if (r <= 0)
+            break;
+
+        esp_partition_write(ota_part, offset, buf, r);
+        crc = ota_crc32_update(crc, buf, r);
+
+        offset += r;
+        total += r;
+    }
+
+    esp_http_client_close(client);
+    esp_http_client_cleanup(client);
+
+    if (total != content_length)
+    {
+        ESP_LOGE(TAG, "ota download incomplete: %d/%d", total, content_length);
+        return false;
+    }
+
+    ota_size = (uint32_t)total;
+    ota_crc = crc ^ 0xFFFFFFFFu;
+    ESP_LOGI(TAG, "ota downloaded %u bytes, crc=0x%08x",
+             (unsigned)ota_size, (unsigned)ota_crc);
+    return true;
+}
+
+// OTA 转发任务：等 STM32 重启打印 BOOTLOADER → 发 U + 固件 + CRC
+static void ota_send_task(void *arg)
+{
+    // 停止串口接收任务，独占 UART 给 OTA 流程用
+    ota_active = true;
+    ESP_LOGI(TAG, "ota waiting STM32 bootloader...");
+
+    // 等 STM32 重启，打印 BOOTLOADER
+    if (!wait_uart_token("BOOTLOADER", 30000))
+    {
+        ESP_LOGE(TAG, "ota no bootloader banner");
+        ota_active = false;
+        vTaskDelete(NULL);
+        return;
+    }
+
+    // 发 U，等 UPGRADE
+    uart_write_bytes(UART_PORT, "U", 1);
+    if (!wait_uart_token("UPGRADE\r\n", 5000))
+    {
+        ESP_LOGE(TAG, "ota no UPGRADE");
+        ota_active = false;
+        vTaskDelete(NULL);
+        return;
+    }
+
+    // 发固件大小（小端）
+    uint8_t hdr[4];
+    hdr[0] = ota_size & 0xFF;
+    hdr[1] = (ota_size >> 8) & 0xFF;
+    hdr[2] = (ota_size >> 16) & 0xFF;
+    hdr[3] = (ota_size >> 24) & 0xFF;
+    uart_write_bytes(UART_PORT, hdr, 4);
+
+    // 等 READY（W25Q16 整片擦除，要等几秒）
+    if (!wait_uart_token("READY\r\n", 30000))
+    {
+        ESP_LOGE(TAG, "ota no READY");
+        ota_active = false;
+        vTaskDelete(NULL);
+        return;
+    }
+
+    // 从 ota_cache 分块读出，转发给 STM32
+    static uint8_t fbuf[OTA_CHUNK_SIZE];
+    uint32_t offset = 0;
+    while (offset < ota_size)
+    {
+        uint32_t chunk = ((ota_size - offset) < OTA_CHUNK_SIZE)
+                            ? (ota_size - offset) : OTA_CHUNK_SIZE;
+        esp_partition_read(ota_part, offset, fbuf, chunk);
+        uart_write_bytes(UART_PORT, fbuf, chunk);
+        offset += chunk;
+    }
+
+    // 发 CRC
+    uint8_t crcb[4];
+    crcb[0] = ota_crc & 0xFF;
+    crcb[1] = (ota_crc >> 8) & 0xFF;
+    crcb[2] = (ota_crc >> 16) & 0xFF;
+    crcb[3] = (ota_crc >> 24) & 0xFF;
+    uart_write_bytes(UART_PORT, crcb, 4);
+
+    // 等 DONE
+    wait_uart_token("DONE\r\n", 30000);
+
+    ESP_LOGI(TAG, "ota finished");
+    ota_active = false;
+    vTaskDelete(NULL);
+}
+
+// 命令：ota_start —— STM32 请求下载固件，下载完回 ok，STM32 收到 ok 后才复位
+static void handle_ota_start(cJSON *params)
+{
+    cJSON *url = cJSON_GetObjectItem(params, "url");
+    if (!url)
+    {
+        send_err("ota_start", "bad params");
+        return;
+    }
+
+    // 同步下载固件（会阻塞几秒，但这时 STM32 在等回包，没关系）
+    if (!ota_download(url->valuestring))
+    {
+        send_err("ota_start", "download fail");
+        return;
+    }
+
+    // 下载完成，回 ok；STM32 收到后才会软件复位
+    send_ok("ota_start");
+
+    // 启动转发任务：等 STM32 复位打印 BOOTLOADER，然后发固件
+    xTaskCreate(ota_send_task, "ota_send", 8192, NULL, 5, NULL);
+}
+
 // 解析一帧 JSON，分派到对应命令
 static void process_frame(const char *frame)
 {
@@ -360,6 +600,11 @@ static void process_frame(const char *frame)
         if (params) handle_mqtt_subscribe(params);
         else send_err("mqtt_subscribe", "bad params");
     }
+    else if (strcmp(cmd->valuestring, "ota_start") == 0)
+    {
+        if (params) handle_ota_start(params);
+        else send_err("ota_start", "bad params");
+    }
     else
     {
         send_err(cmd->valuestring, "unknown cmd");
@@ -373,10 +618,25 @@ static void uart_rx_task(void *arg)
 {
     static char rx_buf[RX_BUF_SIZE];
     static int rx_len = 0;
+    static bool was_ota = false;
     uint8_t c;
 
     while (1)
     {
+        // OTA 期间不读串口，避免和 ota_send_task 抢字节
+        if (ota_active)
+        {
+            was_ota = true;
+            vTaskDelay(pdMS_TO_TICKS(10));
+            continue;
+        }
+        // OTA 刚结束：清掉残留的半截字节，重新开始接收
+        if (was_ota)
+        {
+            was_ota = false;
+            rx_len = 0;
+        }
+
         int len = uart_read_bytes(UART_PORT, &c, 1, pdMS_TO_TICKS(100));
         if (len > 0)
         {
@@ -482,5 +742,5 @@ void app_main(void)
 
     ESP_LOGI(TAG, "firmware started");
 
-    xTaskCreate(uart_rx_task, "uart_rx", 4096, NULL, 5, NULL);
+    xTaskCreate(uart_rx_task, "uart_rx", 4096, NULL, 5, &uart_rx_task_handle);
 }

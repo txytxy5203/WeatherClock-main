@@ -2,6 +2,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include "stm32f4xx.h"
 #include "FreeRTOS.h"
 #include "task.h"
 #include "timers.h"
@@ -34,6 +35,10 @@
                                      MLOOP_EVT_WIFI_UPDATE | \
                                      MLOOP_EVT_INNER_UPDATE | \
                                      MLOOP_EVT_OUTDOOR_UPDATE)
+
+// ===== 阶段C：OTA =====
+static volatile bool ota_request = false;
+static char ota_url[128];
 
 static TimerHandle_t time_sync_timer;
 static TimerHandle_t wifi_update_timer;
@@ -209,19 +214,52 @@ static void outdoor_update(void)
     main_page_redraw_outdoor_weather_icon(weather.weather_code);
 }
 
-// ===== 阶段2：MQTT 云端命令回调（收到云端消息时由 esp_at 中断触发） =====
+// ===== 阶段2：MQTT 云端命令回调 =====
+// 重要：此回调运行在 USART1 接收中断上下文里，绝不能调 printf！
+//       printf 底层 fputc 是轮询阻塞发送；且在中断里调 printf 可能触发
+//       newlib 的 I/O 锁重入死锁，把整个系统卡死。
+//       所以这里只做最轻量的操作：判断命令 + 设置标志，打印一律留给任务做。
 static void on_mqtt_event(esp_mqtt_event_t *event)
 {
-    printf("[MQTT] cmd on %s: %s\n", event->topic, event->payload);
+    if (strncmp(event->payload, "ota:", 4) == 0)
+    {
+        // 云端下发 OTA 命令，payload 格式 "ota:http://..."
+        strncpy(ota_url, event->payload + 4, sizeof(ota_url) - 1);
+        ota_url[sizeof(ota_url) - 1] = '\0';
 
-    // 示例：云端发 "led_on" / "led_off" 命令（可扩展成任意业务动作）
-    if (strstr(event->payload, "led_on"))
-    {
-        printf("[MQTT] -> LED ON\n");
+        // 去掉末尾可能带的 \r \n：某些 MQTT 客户端/主题会附上换行，
+        // 若不剥掉，URL 里就混进换行，拼出的 JSON 帧会被切成两半
+        size_t l = strlen(ota_url);
+        while (l > 0 && (ota_url[l - 1] == '\n' || ota_url[l - 1] == '\r'))
+            ota_url[--l] = '\0';
+
+        ota_request = true;
     }
-    else if (strstr(event->payload, "led_off"))
+}
+
+// ===== 阶段C：OTA 任务（低优先级，阻塞等待 OTA 请求） =====
+static void ota_task(void *param)
+{
+    (void)param;
+    printf("[OTA] task running\n");   // 诊断：确认任务被创建且开始调度
+    while (1)
     {
-        printf("[MQTT] -> LED OFF\n");
+        while (!ota_request)
+            vTaskDelay(pdMS_TO_TICKS(100));
+
+        ota_request = false;
+        printf("[OTA] start: %s\n", ota_url);
+
+        if (esp_at_ota_start(ota_url))
+        {
+            printf("[OTA] downloaded, resetting...\n");
+            vTaskDelay(pdMS_TO_TICKS(200));
+            NVIC_SystemReset();
+        }
+        else
+        {
+            printf("[OTA] download failed\n");
+        }
     }
 }
 
@@ -269,6 +307,9 @@ void app_init(void)
 
     // 阶段2：订阅云端命令主题（下发的命令通过 on_mqtt_event 回调处理）
     esp_at_mqtt_subscribe("device/weatherclock/command", on_mqtt_event);
+
+    // 阶段C：创建 OTA 任务（低优先级，负责下载固件 + 软件复位）
+    xTaskCreate(ota_task, "ota", 1024, NULL, 4, NULL);
     
     // 启动所有定时器
     xTimerStart(time_update_timer, 0);

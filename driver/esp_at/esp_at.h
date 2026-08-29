@@ -52,4 +52,7 @@ bool esp_at_mqtt_publish(const char *topic, const char *payload);
 // 订阅云端主题（收到消息通过 callback 回调）
 bool esp_at_mqtt_subscribe(const char *topic, esp_mqtt_event_cb_t callback);
 
+// 请求 ESP32 下载固件并准备升级（下载完返回 true，之后 STM32 可软件复位进 Bootloader）
+bool esp_at_ota_start(const char *url);
+
 #endif /* __ESP_AT_H__ */

@@ -1,22 +1,25 @@
 /**
- * STM32F407 Bootloader（阶段B：断电安全升级）
+ * STM32F407 Bootloader（阶段C：配合 ESP32 的 WiFi OTA 升级）
  *
- * 升级协议：
+ * 升级协议（与阶段B 相同，只是串口换成 USART1，由 ESP32 下发固件）：
  *   ① 上电打印 BOOTLOADER，3 秒内发 'U'(0x55) 进入升级
  *   ② 发 4 字节固件大小（小端）
  *   ③ Bootloader 擦除外置 W25Q16，打印 "READY"
  *   ④ 发固件数据（连续流）
  *   ⑤ 发 4 字节 CRC32（固件数据的 CRC，小端）
- *   ⑥ 校验通过 → 从 W25Q16 搬进内部 Flash → "DONE" → 跳转 APP
+ *   ⑥ 校验通过 → 从 W25Q16 搬进内部 Flash → "DONE" → 复位重启 → 跳转新 APP
  *
- * 阶段B 相比阶段A 的改进：
- *   1. 外置 W25Q16 暂存：传固件阶段断电不影响内部 Flash 旧 APP（断电安全）
- *   2. CRC32 校验：固件完整才搬进内部 Flash
- *   3. 串口 RX 改用"中断 + 环形缓冲区"：解决 115200 高速传输时，
- *      轮询接收 + 擦写 Flash 的等待导致数据溢出（overrun）丢失的问题
+ * 相比阶段B 的变化：
+ *   - 串口从 USART2(PA2/PA3) 改为 USART1(PA9/PA10)
+ *     原因：ESP32 的电线本来就接在 USART1 上，改这里就能让 ESP32 下发固件，
+ *           不用动任何硬件接线。
+ *   - 升级完成后用 NVIC_SystemReset() 复位，而不是直接 jump_to_app
+ *     原因：bootloader 阶段 USART1 的寄存器/中断标志已被使用，若直接跳转，
+ *           这些残留状态会干扰 APP 的串口初始化，导致 APP 发得出命令(TX 正常)
+ *           却收不到响应(RX 异常)。
  *
  * 引脚：
- *   USART2：PA2(TX) / PA3(RX)   —— 与电脑 USB-TTL 通信
+ *   USART1：PA9(TX) / PA10(RX)   —— 与 ESP32 通信
  *   W25Q16：SPI1（PB3/SCK, PB4/MISO, PB5/MOSI），CS=PB0
  */
 #include <stdbool.h>
@@ -29,23 +32,23 @@
 #define CHUNK_SIZE      256u                               // 处理块大小（= W25Q16 页大小）
 #define STAGING_ADDR    0UL                                // W25Q16 内暂存起始地址
 
-/* ============ USART2 ============ */
+/* ============ USART1 ============ */
 
-static void usart2_init(void)
+static void usart1_init(void)
 {
     GPIO_InitTypeDef  gpio;
     USART_InitTypeDef usart;
     NVIC_InitTypeDef  nvic;
 
     RCC_AHB1PeriphClockCmd(RCC_AHB1Periph_GPIOA, ENABLE);
-    RCC_APB1PeriphClockCmd(RCC_APB1Periph_USART2, ENABLE);
+    RCC_APB2PeriphClockCmd(RCC_APB2Periph_USART1, ENABLE);   // USART1 在 APB2
 
-    GPIO_PinAFConfig(GPIOA, GPIO_PinSource2, GPIO_AF_USART2);  // PA2=TX
-    GPIO_PinAFConfig(GPIOA, GPIO_PinSource3, GPIO_AF_USART2);  // PA3=RX
+    GPIO_PinAFConfig(GPIOA, GPIO_PinSource9,  GPIO_AF_USART1);  // PA9 = TX
+    GPIO_PinAFConfig(GPIOA, GPIO_PinSource10, GPIO_AF_USART1);  // PA10 = RX
 
     GPIO_StructInit(&gpio);
     gpio.GPIO_Mode  = GPIO_Mode_AF;
-    gpio.GPIO_Pin   = GPIO_Pin_2 | GPIO_Pin_3;
+    gpio.GPIO_Pin   = GPIO_Pin_9 | GPIO_Pin_10;
     gpio.GPIO_Speed = GPIO_High_Speed;
     gpio.GPIO_OType = GPIO_OType_PP;
     gpio.GPIO_PuPd  = GPIO_PuPd_UP;
@@ -58,23 +61,23 @@ static void usart2_init(void)
     usart.USART_Parity              = USART_Parity_No;
     usart.USART_HardwareFlowControl = USART_HardwareFlowControl_None;
     usart.USART_Mode                = USART_Mode_Rx | USART_Mode_Tx;
-    USART_Init(USART2, &usart);
+    USART_Init(USART1, &usart);
 
     /* 接收中断：解决高速传输下的数据溢出（overrun） */
-    USART_ITConfig(USART2, USART_IT_RXNE, ENABLE);
-    nvic.NVIC_IRQChannel                   = USART2_IRQn;
+    USART_ITConfig(USART1, USART_IT_RXNE, ENABLE);
+    nvic.NVIC_IRQChannel                   = USART1_IRQn;
     nvic.NVIC_IRQChannelPreemptionPriority = 0;
     nvic.NVIC_IRQChannelSubPriority        = 0;
     nvic.NVIC_IRQChannelCmd                = ENABLE;
     NVIC_Init(&nvic);
 
-    USART_Cmd(USART2, ENABLE);
+    USART_Cmd(USART1, ENABLE);
 }
 
 static void usart_putc(char c)
 {
-    while (USART_GetFlagStatus(USART2, USART_FLAG_TXE) == RESET);
-    USART_SendData(USART2, (uint8_t)c);
+    while (USART_GetFlagStatus(USART1, USART_FLAG_TXE) == RESET);
+    USART_SendData(USART1, (uint8_t)c);
 }
 
 static void usart_puts(const char *s)
@@ -105,11 +108,11 @@ static volatile uint32_t rx_head = 0;   // 中断写入位置
 static volatile uint32_t rx_tail = 0;   // 主循环读取位置
 
 /* 接收中断：快速把字节存入环形缓冲区 */
-void USART2_IRQHandler(void)
+void USART1_IRQHandler(void)
 {
-    if (USART_GetITStatus(USART2, USART_IT_RXNE) != RESET)
+    if (USART_GetITStatus(USART1, USART_IT_RXNE) != RESET)
     {
-        uint8_t    c    = (uint8_t)USART_ReceiveData(USART2);
+        uint8_t    c    = (uint8_t)USART_ReceiveData(USART1);
         uint32_t   next = (rx_head + 1) % RX_BUF_SIZE;
 
         if (next != rx_tail)          // 缓冲区未满才写入（满了丢弃，避免覆盖）
@@ -259,6 +262,12 @@ static void do_upgrade(void)
     program_internal_from_staging(size);
 
     usart_puts("DONE\r\n");
+
+    /* ⑥ 升级完成后完整复位，而不是直接 jump_to_app。
+       原因：bootloader 阶段 USART1 的寄存器/中断标志已被使用，
+       若直接跳转，残留状态会干扰 APP 串口初始化（TX 正常、RX 收不到）。
+       复位后重新进 bootloader，3 秒内未收到 'U' 会干净地跳到新 APP。 */
+    NVIC_SystemReset();
 }
 
 /* ============ 跳转 APP ============ */
@@ -279,7 +288,10 @@ static void jump_to_app(void)
 
     app_entry = (app_entry_t)(*(volatile uint32_t *)(APP_ADDR + 4));
 
-    __disable_irq();
+    /* 注意：必须恢复中断！PRIMASK 若是 1（全局关中断），
+       APP 会收不到任何中断（USART RX 等），表现为"能发不能收"。
+       __set_PRIMASK(0) 会把全局中断重新打开。 */
+    __set_PRIMASK(0);
     __set_MSP(app_stack);
     app_entry();
 }
@@ -289,16 +301,26 @@ int main(void)
     uint8_t c;
 
     SystemInit();
-    usart2_init();
+    usart1_init();
 
     usart_puts("BOOTLOADER\r\n");
-    usart_puts("SEND U TO UPGRADE\r\n");
+    usart_puts("SEND U TO START\r\n");
 
-    if (ring_getc_timeout(&c, 3000))
+    /* 3 秒内扫描 'U'，忽略其它字节。
+       原因：ESP32 平时是 JSON 处理模式，可能会回发一些非 U 字节，
+       这里只关心有没有 'U'，其它一律跳过。 */
+    bool got_u = false;
+    for (uint32_t t = 0; t < 3000 && !got_u; t++)
     {
-        if (c == 'U')
-            do_upgrade();
+        if (ring_getc_timeout(&c, 1))   // 每 1ms 取一个字节
+        {
+            if (c == 'U')
+                got_u = true;
+        }
     }
+
+    if (got_u)
+        do_upgrade();
 
     jump_to_app();
 
