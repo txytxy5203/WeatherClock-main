@@ -41,6 +41,13 @@
 
 ---
 
+## 3. 硬件图片
+
+![alt text](docs/image/屏幕.jpg)
+![alt text](docs/image/stm32f407.jpg)
+![alt text](docs/image/esp32.jpg)
+
+
 ## 2. 软件架构
 
 ### 2.1 整体分层
@@ -254,7 +261,5 @@ tools/            Python 升级脚本等
 
 ## 10. 后续规划
 
-- [ ] WiFi OTA 最后联调（修复版固件验证"升级后通信恢复"）
 - [ ] LVGL 图形界面（替代当前点阵驱动）
 - [ ] MQTT 接入阿里云 IoT（当前用公共 Broker）
-- [ ] cJSON + 配置存储（WiFi/城市等参数可配置）
